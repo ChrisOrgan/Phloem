@@ -1,17 +1,17 @@
 [package]
-name = "xylem"
+name = "phloem"
 version = "0.1.0"
 edition = "2021"
 description = "A fast plain-text editor for biological sequence files (FASTA, FASTQ, PHYLIP, NEXUS, Clustal)"
 license = "MIT OR Apache-2.0"
-default-run = "xylem"
+default-run = "phloem"
 
 [lib]
-name = "xylem"
+name = "phloem"
 path = "src/lib.rs"
 
 [[bin]]
-name = "xylem"
+name = "phloem"
 path = "src/main.rs"
 
 [dependencies]

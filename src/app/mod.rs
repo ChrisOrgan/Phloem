@@ -340,7 +340,7 @@ enum Confirm {
     Quit,
 }
 
-pub struct XylemApp {
+pub struct PhloemApp {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -372,7 +372,7 @@ fn cmd_shift() -> Modifiers {
     Modifiers::COMMAND.plus(Modifiers::SHIFT)
 }
 
-impl XylemApp {
+impl PhloemApp {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -383,7 +383,7 @@ impl XylemApp {
             p.push("Hack".to_owned());
         }
         cc.egui_ctx.set_fonts(fonts);
-        let mut app = XylemApp {
+        let mut app = PhloemApp {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
@@ -1133,7 +1133,7 @@ impl XylemApp {
                     self.shortcuts = true;
                     ui.close_menu();
                 }
-                if ui.button("About Xylem").clicked() {
+                if ui.button("About Phloem").clicked() {
                     self.about = true;
                     ui.close_menu();
                 }
@@ -1340,8 +1340,8 @@ impl XylemApp {
         }
 
         if self.about {
-            egui::Window::new("About Xylem").open(&mut self.about).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.heading(format!("Xylem {}", env!("CARGO_PKG_VERSION")));
+            egui::Window::new("About Phloem").open(&mut self.about).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.heading(format!("Phloem {}", env!("CARGO_PKG_VERSION")));
                 ui.label("A fast plain-text editor for biological sequence files.");
                 ui.label("FASTA · FASTQ · PHYLIP · NEXUS · Clustal · GenBank");
                 ui.add_space(6.0);
@@ -1444,7 +1444,7 @@ pub fn human_size(n: usize) -> String {
     }
 }
 
-impl eframe::App for XylemApp {
+impl eframe::App for PhloemApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(if self.settings.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         self.poll(ctx);

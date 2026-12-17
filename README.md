@@ -1,6 +1,6 @@
-# Xylem
+# Phloem
 
-Xylem is a plain-text editor for biological sequence files, built in Rust. It combines a
+Phloem is a plain-text editor for biological sequence files, built in Rust. It combines a
 Notepad++ / Sublime Text style editor with the basic tools of sequence editors such as
 BioEdit and Mesquite, and it opens very large flat files (multi-gigabyte FASTQ, whole
 genomes on one line) in well under a second.
@@ -9,10 +9,10 @@ It is a companion to [Canopy](https://github.com/ChrisOrgan/Canopy) and uses the
 stack (eframe / egui, rfd), so it runs on macOS, Windows and Linux.
 
 <p align="center">
-  <img alt="Xylem showing an interleaved NEXUS alignment with colored nucleotides" src="/assets/screen_text.png" width="100%">
+  <img alt="Phloem showing an interleaved NEXUS alignment with colored nucleotides" src="/assets/screen_text.png" width="100%">
 </p>
 <p align="center">
-  <img alt="Xylem's alignment view with a block of cells selected" src="/assets/screen_alignment.png" width="100%">
+  <img alt="Phloem's alignment view with a block of cells selected" src="/assets/screen_alignment.png" width="100%">
 </p>
 
 ## Build & run
@@ -28,11 +28,11 @@ cargo test                                   # test suite
 ### Command line
 
 ```bash
-xylem convert in.nex out.phy                 # FASTA / PHYLIP / NEXUS / Clustal (from FASTQ and GenBank too)
-xylem convert in.fasta out.txt --to nexus --width 80
-xylem stats reads.fastq                      # read counts, lengths, N50, GC, quality
-xylem stats aln.phy                          # sites, parsimony-informative sites, gaps, composition
-xylem info genome.fa                         # open + index a file and report the time
+phloem convert in.nex out.phy                 # FASTA / PHYLIP / NEXUS / Clustal (from FASTQ and GenBank too)
+phloem convert in.fasta out.txt --to nexus --width 80
+phloem stats reads.fastq                      # read counts, lengths, N50, GC, quality
+phloem stats aln.phy                          # sites, parsimony-informative sites, gaps, composition
+phloem info genome.fa                         # open + index a file and report the time
 ```
 
 ## Features

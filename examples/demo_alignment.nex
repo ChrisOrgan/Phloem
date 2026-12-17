@@ -1,5 +1,5 @@
 #NEXUS
-[Synthetic demo data generated for Xylem; not real sequences.]
+[Synthetic demo data generated for Phloem; not real sequences.]
 
 BEGIN DATA;
 	DIMENSIONS NTAX=8 NCHAR=360;

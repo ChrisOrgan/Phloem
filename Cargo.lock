@@ -1851,6 +1851,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "phloem"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "memchr",
+ "memmap2",
+ "regex",
+ "rfd",
+ "serde",
+]
+
+[[package]]
 name = "pin-project"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3126,20 +3140,6 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
-
-[[package]]
-name = "xylem"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "eframe",
- "egui",
- "memchr",
- "memmap2",
- "regex",
- "rfd",
- "serde",
-]
 
 [[package]]
 name = "yoke"

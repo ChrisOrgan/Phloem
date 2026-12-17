@@ -38,12 +38,12 @@ impl Format {
         }
     }
 
-    /// Formats that hold a set of sequences Xylem can show as an alignment.
+    /// Formats that hold a set of sequences Phloem can show as an alignment.
     pub fn is_sequence_set(self) -> bool {
         matches!(self, Format::Fasta | Format::Phylip | Format::Nexus | Format::Clustal | Format::Fastq)
     }
 
-    /// Formats Xylem can write an alignment to.
+    /// Formats Phloem can write an alignment to.
     pub const WRITABLE: [Format; 4] = [Format::Fasta, Format::Phylip, Format::Nexus, Format::Clustal];
 
     pub fn from_extension(ext: &str) -> Option<Format> {
@@ -167,7 +167,7 @@ pub fn parse(bytes: &[u8], format: Format) -> Result<Alignment, ParseError> {
             if bytes.iter().any(|&b| b == b'>') {
                 Ok(parse_fasta(bytes))
             } else {
-                err("Not a sequence format Xylem can read as an alignment")
+                err("Not a sequence format Phloem can read as an alignment")
             }
         }
     }

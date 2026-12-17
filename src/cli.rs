@@ -12,16 +12,16 @@ use crate::text::Document;
 
 pub const COMMANDS: [&str; 5] = ["convert", "stats", "info", "help", "--help"];
 
-const HELP: &str = "Xylem: a fast plain-text editor for biological sequence files
+const HELP: &str = "Phloem: a fast plain-text editor for biological sequence files
 
 Usage:
-  xylem [FILES…]                     open files in the editor
-  xylem convert IN OUT [--to FORMAT] [--width N]
+  phloem [FILES…]                     open files in the editor
+  phloem convert IN OUT [--to FORMAT] [--width N]
                                      convert between FASTA, PHYLIP, NEXUS and Clustal
                                      (format from --to or OUT's extension; input may
                                      also be FASTQ or GenBank)
-  xylem stats FILE [--alignment]     sequence statistics (or alignment statistics)
-  xylem info FILE                    open and index FILE, and report how long it took
+  phloem stats FILE [--alignment]     sequence statistics (or alignment statistics)
+  phloem info FILE                    open and index FILE, and report how long it took
 ";
 
 fn open(path: &Path) -> Result<(Document, Format)> {
@@ -66,7 +66,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<()> {
     };
     match cmd {
         "convert" => {
-            let [input, output] = positional[..] else { bail!("usage: xylem convert IN OUT [--to FORMAT] [--width N]") };
+            let [input, output] = positional[..] else { bail!("usage: phloem convert IN OUT [--to FORMAT] [--width N]") };
             let out_path = Path::new(output);
             let to = match flag("--to") {
                 Some(f) => format_named(&f)?,
@@ -79,7 +79,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<()> {
             eprintln!("{} sequences, {} {} → {}", a.len(), from.name(), input, to.name());
         }
         "stats" => {
-            let [input] = positional[..] else { bail!("usage: xylem stats FILE [--alignment]") };
+            let [input] = positional[..] else { bail!("usage: phloem stats FILE [--alignment]") };
             let (doc, format) = open(Path::new(input))?;
             let alignment = args.iter().any(|a| a == "--alignment") || matches!(format, Format::Phylip | Format::Nexus | Format::Clustal);
             if alignment {
@@ -91,7 +91,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<()> {
             }
         }
         "info" => {
-            let [input] = positional[..] else { bail!("usage: xylem info FILE") };
+            let [input] = positional[..] else { bail!("usage: phloem info FILE") };
             let t = Instant::now();
             let (doc, format) = open(Path::new(input))?;
             let elapsed = t.elapsed();

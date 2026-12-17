@@ -1,4 +1,4 @@
-//! Xylem: a fast plain-text editor for biological sequence files.
+//! Phloem: a fast plain-text editor for biological sequence files.
 
 pub mod app;
 pub mod cli;

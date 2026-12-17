@@ -654,7 +654,7 @@ impl Document {
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tmp = dir.join(format!(".{}.xylem-tmp", name));
+        let tmp = dir.join(format!(".{}.phloem-tmp", name));
         {
             let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
             self.text.write_to(&mut w)?;
@@ -991,7 +991,7 @@ mod tests {
 
     #[test]
     fn open_and_save_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("xylem-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("phloem-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.fa");
         std::fs::write(&path, b">a\nACGT\n").unwrap();

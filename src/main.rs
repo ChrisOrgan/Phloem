@@ -5,7 +5,7 @@ use std::path::PathBuf;
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Release builds on Windows have no console of their own: with arguments
-    // (command-line use), write to the console Xylem was started from.
+    // (command-line use), write to the console Phloem was started from.
     #[cfg(all(windows, not(debug_assertions)))]
     if !args.is_empty() {
         extern "system" {
@@ -16,8 +16,8 @@ fn main() -> eframe::Result<()> {
             AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
-    if let Some(cmd) = args.first().filter(|a| xylem::cli::COMMANDS.contains(&a.as_str())) {
-        if let Err(e) = xylem::cli::run(cmd, &args[1..]) {
+    if let Some(cmd) = args.first().filter(|a| phloem::cli::COMMANDS.contains(&a.as_str())) {
+        if let Err(e) = phloem::cli::run(cmd, &args[1..]) {
             eprintln!("error: {:#}", e);
             std::process::exit(1);
         }
@@ -25,8 +25,8 @@ fn main() -> eframe::Result<()> {
     }
     let files: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Xylem").with_inner_size([1200.0, 800.0]).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_title("Phloem").with_inner_size([1200.0, 800.0]).with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("Xylem", options, Box::new(move |cc| Ok(Box::new(xylem::app::XylemApp::new(cc, files)))))
+    eframe::run_native("Phloem", options, Box::new(move |cc| Ok(Box::new(phloem::app::PhloemApp::new(cc, files)))))
 }
