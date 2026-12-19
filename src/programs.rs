@@ -1252,8 +1252,25 @@ mod tests {
         assert!((20..90).contains(&weak), "{}", t.to_newick());
         // The labels can be read back, and the same seed gives the same tree.
         assert!(Tree::parse(&t.to_newick()).unwrap().nodes.iter().any(|n| n.name == "100"));
-        assert_eq!(make(b).0, t);
-        assert_ne!(make(Bootstrap { seed: 2, ..b }).0, t);
+        // DecentTree does not always write its branches in the same order, nor the last digit.
+        let clades = |t: &Tree| {
+            let mut v: Vec<(Vec<String>, String, i64)> = Vec::new();
+            for n in t.preorder() {
+                let (mut tips, mut below) = (Vec::new(), vec![n]);
+                while let Some(m) = below.pop() {
+                    if t.is_tip(m) {
+                        tips.push(t.nodes[m].name.clone());
+                    }
+                    below.extend(&t.nodes[m].children);
+                }
+                tips.sort();
+                v.push((tips, t.nodes[n].name.clone(), (t.nodes[n].length.unwrap_or(0.0) * 1e8).round() as i64));
+            }
+            v.sort();
+            v
+        };
+        assert_eq!(clades(&make(b).0), clades(&t));
+        assert_ne!(clades(&make(Bootstrap { seed: 2, ..b }).0), clades(&t));
         let (high, _) = make(Bootstrap { least: 95, ..b });
         assert_eq!((high.nodes[up(&high, "a")].name.as_str(), high.nodes[up(&high, "d")].name.as_str()), ("100", ""));
         let (c, notes) = make(Bootstrap { consensus: true, ..b });

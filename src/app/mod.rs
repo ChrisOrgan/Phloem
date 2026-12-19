@@ -2494,6 +2494,16 @@ impl PhloemApp {
                 ui.label(egui::RichText::new("Large files are memory-mapped and indexed in parallel; only the visible part of the text is ever laid out.").weak());
                 ui.add_space(6.0);
                 ui.label("Written by Chris Organ with Claude Code (Anthropic).");
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Please cite").strong());
+                ui.label(references::PHLOEM);
+                ui.horizontal(|ui| {
+                    ui.hyperlink(references::PHLOEM_DOI);
+                    if ui.button("Copy citation").clicked() {
+                        ui.output_mut(|o| o.copied_text = format!("{} {}", references::PHLOEM, references::PHLOEM_DOI));
+                    }
+                });
+                ui.add_space(6.0);
                 ui.label(egui::RichText::new("© 2026 Chris Organ. MIT license; the programs and dictionaries that come with Phloem have their own.").weak().small());
             });
         }

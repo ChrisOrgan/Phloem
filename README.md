@@ -5,6 +5,8 @@
   </picture>
 </h1>
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25432453.svg)](https://doi.org/10.5281/zenodo.25432453)
+
 A fast plain-text editor with added support for CSV, TSV, Nexus & sequence formats, built in Rust with Claude Code. Phloem edits a file in two views: as **text**, or as an **alignment** with a row for each
 sequence. Changes in one appear in the other. It opens multi-gigabyte files in about a
 second or less, and runs on Windows, macOS and Linux. Your favorite text editor with support for comparative biological data.
@@ -106,9 +108,19 @@ phloem help                                   # all commands and options
 The versions, sources and licenses of the bundled programs are in
 [programs/README.md](programs/README.md).
 
+## Citation
+
+If you use Phloem in your work, please cite it, with the version you used:
+
+> Organ C (2026) Phloem [Computer software]. Zenodo. <https://doi.org/10.5281/zenodo.25432453>
+
+That DOI covers all versions and leads to the newest. To cite one version exactly, use its own
+DOI, which Zenodo lists on the same page. Version 1.0.1 is
+[10.5281/zenodo.25432454](https://doi.org/10.5281/zenodo.25432454).
+
 ## References
 
-Please cite the programs and methods you used. Help › References has the same list.
+Please also cite the programs and methods you used. Help › References has the same list.
 
 ### Programs that come with Phloem
 

@@ -2,6 +2,11 @@
 
 use egui::{Context, RichText};
 
+/// How to cite Phloem itself.
+pub const PHLOEM: &str = concat!("Organ C (2026) Phloem (version ", env!("CARGO_PKG_VERSION"), ") [Computer software]. Zenodo.");
+/// Leads to the newest version: the DOI of a version is not known until after it is released.
+pub const PHLOEM_DOI: &str = "https://doi.org/10.5281/zenodo.25432453";
+
 struct Reference {
     /// What it is cited for.
     used: &'static str,

@@ -82,7 +82,7 @@ Full statistics for the 957 MB FASTQ take about 2 s.
   after columns are added or removed.
 - Saving is done on the interface thread; saving a multi-gigabyte file pauses it for a
   few seconds.
-- Version 1.0.0 was built and tested on Windows. On Linux and macOS, only automatic tests were
+- Phloem was built and tested on Windows. On Linux and macOS, only automatic tests were
   run, not the windows and menus.
 - PRANK on Linux and macOS uses newer versions of MAFFT and Exonerate than on Windows, so its
   alignments can differ a little between them.
