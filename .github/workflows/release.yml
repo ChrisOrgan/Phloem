@@ -1,0 +1,123 @@
+# Builds the packages for Windows, Linux and macOS, with the programs Phloem uses.
+#
+# Pushing a tag such as v1.0.0 makes a draft release with the packages, to look over and publish on
+# GitHub. "Run workflow" in the Actions tab only builds them: they are at the bottom of the run's page.
+name: Release
+
+on:
+  push:
+    tags: [ "v*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false  # one platform failing doesn't cancel the others
+      matrix:
+        include:
+          - name: Windows (x64)
+            os: windows-latest
+            system: windows-x64
+          # The oldest Linux and macOS offered: the packages need at least the version they are built on.
+          - name: Linux (x64)
+            os: ubuntu-22.04
+            system: linux-x64
+          - name: macOS (Apple silicon)
+            os: macos-15
+            system: macos-arm64
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Check that the tag is the version in Cargo.toml
+      if: github.ref_type == 'tag'
+      run: |
+        version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+        if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $version"
+          exit 1
+        fi
+
+    - name: Install what the Linux build needs
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential git autoconf automake pkg-config file \
+          libargtable2-dev libglib2.0-dev zlib1g-dev \
+          libgtk-3-dev libxkbcommon-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev
+
+    - name: Install what the macOS build needs
+      if: runner.os == 'macOS'
+      run: brew install autoconf automake pkgconf argtable glib libomp
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache build
+      uses: Swatinem/rust-cache@v2
+
+    - name: Build the programs
+      if: runner.os != 'Windows'
+      run: |
+        if [ "$RUNNER_OS" = macOS ]; then
+          export MACOSX_DEPLOYMENT_TARGET=$(sw_vers -productVersion | cut -d. -f1).0
+        fi
+        bash programs/source/build.sh "$RUNNER_TEMP/programs"
+        echo "PHLOEM_TEST_PROGRAMS=$RUNNER_TEMP/programs" >> "$GITHUB_ENV"
+
+    # These include alignments and trees made with the programs.
+    - name: Run the tests
+      run: cargo test
+
+    - name: Package
+      if: runner.os != 'Windows'
+      run: bash package.sh "$RUNNER_TEMP/programs"
+
+    - name: Package
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: ./package.ps1
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ${{ matrix.system }}
+        path: |
+          dist/Phloem-*.zip
+          dist/Phloem-*.tar.gz
+        if-no-files-found: error
+        compression-level: 0
+
+  release:
+    name: Draft release
+    needs: package  # all of them
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        merge-multiple: true
+
+    - name: Add the packages to the release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        sha256sum Phloem-* | tee SHA256SUMS.txt
+        # The release may have been made on GitHub together with the tag.
+        gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 ||
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Phloem ${GITHUB_REF_NAME#v}" --generate-notes
+        gh release upload "$GITHUB_REF_NAME" Phloem-* SHA256SUMS.txt --clobber

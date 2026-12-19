@@ -1,6 +1,8 @@
 # Builds Phloem and puts it, with the programs it uses, in dist\Phloem and a zip file.
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+# Without this, phloem.exe needs the Visual C++ runtime, which not every computer has.
+$env:RUSTFLAGS = "-C target-feature=+crt-static"
 cargo build --release --manifest-path (Join-Path $root 'Cargo.toml')
 if ($LASTEXITCODE) { throw 'The build failed. If Phloem is open, close it and try again.' }
 $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value

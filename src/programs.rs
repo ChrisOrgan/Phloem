@@ -94,17 +94,25 @@ fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Phloem's `programs` folder: beside the program, or in the project when it was built there.
+/// Phloem's `programs` folder.
 fn included() -> Option<PathBuf> {
     if cfg!(test) {
-        return Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("programs"));
+        // The release workflow tests the programs it made, which are somewhere else.
+        return Some(std::env::var_os("PHLOEM_TEST_PROGRAMS").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("programs"), PathBuf::from));
     }
     let exe = std::env::current_exe().ok()?;
-    let dir = exe.canonicalize().unwrap_or(exe).parent()?.to_path_buf();
+    included_with(&exe.canonicalize().unwrap_or(exe))
+}
+
+/// The `programs` folder for Phloem at `exe`: beside it, in the Resources of a macOS app, or
+/// in the project when it was built there.
+fn included_with(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?.to_path_buf();
     // Windows writes a canonical path as \\?\C:\…, which the Cygwin programs cannot use.
     let dir = dir.to_str().and_then(|s| s.strip_prefix(r"\\?\")).filter(|s| !s.starts_with("UNC")).map(PathBuf::from).unwrap_or_else(|| dir.clone());
     let built = dir.parent().filter(|p| p.file_name().map_or(false, |n| n == "target")).and_then(|p| p.parent());
-    let found = [Some(dir.as_path()), built].into_iter().flatten().map(|d| d.join("programs")).find(|d| d.is_dir());
+    let resources = dir.parent().filter(|p| dir.ends_with("Contents/MacOS") && p.is_dir()).map(|p| p.join("Resources"));
+    let found = [Some(dir.as_path()), resources.as_deref(), built].into_iter().flatten().map(|d| d.join("programs")).find(|d| d.is_dir());
     found
 }
 
@@ -138,6 +146,15 @@ impl Program {
                     let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
                     let dirs = [p.parent().unwrap_or(p).to_path_buf(), windows.join("System32"), windows];
                     c.env("PATH", std::env::join_paths(dirs).unwrap_or_default()).env_remove("MAFFT_BINARIES");
+                } else {
+                    // PRANK finds its MAFFT and Exonerate on the PATH if the path of its own
+                    // folder has a space or is long.
+                    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+                    let dirs = p.parent().map(Path::to_path_buf).into_iter().chain(std::env::split_paths(&path));
+                    if let Ok(path) = std::env::join_paths(dirs) {
+                        c.env("PATH", path);
+                    }
+                    c.env_remove("MAFFT_BINARIES");
                 }
                 c
             }
@@ -1041,11 +1058,31 @@ mod tests {
         assert_eq!(b"aU?*".map(|b| plain(b, SeqType::Protein)), *b"AXXX");
     }
 
-    /// The programs included are for Windows; elsewhere these tests need them installed.
+    /// The programs in the project are for Windows. Elsewhere these tests need them installed,
+    /// or a folder of them in PHLOEM_TEST_PROGRAMS.
     fn here(t: Tool) -> Option<Program> {
         let p = locate(t, "");
-        assert!(!cfg!(windows) || matches!(p, Some(Program::Included(_))), "{} is not in the programs folder", t.name());
+        let needed = cfg!(windows) || std::env::var_os("PHLOEM_TEST_PROGRAMS").is_some();
+        assert!(!needed || matches!(p, Some(Program::Included(_))), "{} is not in the programs folder", t.name());
         p
+    }
+
+    #[test]
+    fn finds_the_programs_folder() {
+        let w = Work::new().unwrap();
+        let make = |d: &str| {
+            let d = w.0.join(d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let beside = make("a/programs");
+        assert_eq!(included_with(&w.0.join("a/phloem")), Some(beside));
+        let (app, resources) = (make("b/Phloem.app/Contents/MacOS"), make("b/Phloem.app/Contents/Resources/programs"));
+        assert_eq!(included_with(&app.join("phloem")), Some(resources));
+        let (built, project) = (make("c/target/release"), make("c/programs"));
+        assert_eq!(included_with(&built.join("phloem")), Some(project));
+        make("d/Resources/programs");
+        assert_eq!(included_with(&make("d/bin").join("phloem")), None);
     }
 
     fn one(a: &str, b: &str, nuc: bool, m: Model, g: Option<f64>) -> Option<f64> {

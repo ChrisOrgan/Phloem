@@ -1,3 +1,5 @@
+# Shell scripts run only with these line ends.
+*.sh text eol=lf
 # Programs and scripts as they were released: no change of line ends.
 programs/** -text
 dictionaries/** -text

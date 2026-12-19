@@ -1,8 +1,11 @@
 # Programs that come with Phloem
 
 Phloem starts these as separate programs. They are not part of Phloem, and each has its own license.
-The files here are for 64-bit Windows 10 and later. On other systems, or to use another version,
-install the program or choose its file in Settings.
+To use another version, install it or choose its file in Settings.
+
+## Windows
+
+The files in the project and in the Windows package are for 64-bit Windows 10 and later.
 
 | Folder | Program | License | Files from |
 |---|---|---|---|
@@ -14,7 +17,26 @@ The PRANK package also holds MAFFT, Exonerate, the Cygwin library and some GNU t
 licenses. `bppancestor.exe` was left out: Phloem does not use it. PRANK's later Windows packages need
 a separate Cygwin installation, so they are not used.
 
-`source` has the source code of Clustal Omega, PRANK and DecentTree. Source code of the other files:
+## Linux and macOS
+
+`source/build.sh` builds these for the packages, from the source code in `source`:
+
+| Folder | Program | License |
+|---|---|---|
+| `clustalo` | Clustal Omega 1.2.4 | GPL 2 or later |
+| `prank` | PRANK v.140603 | GPL 2 or later |
+| `prank` | MAFFT 7.526, without its extensions | BSD |
+| `prank` | Exonerate 2.4.0 (github.com/nathanweeks/exonerate, commit 36c98df) | GPL 3 |
+| `decenttree` | DecentTree 1.0.0 (commit c106c86), with two lines changed to build without Intel's instructions | GPL 2 or later |
+
+Some libraries are built into them: argtable2 (LGPL), GLib (LGPL) with PCRE (BSD), an OpenMP library
+(GCC's or LLVM's), on macOS gettext's libintl (LGPL), and on Linux glibc (LGPL) and zlib. `licenses`
+has their licenses and versions. Their source code comes from Ubuntu 22.04 or Homebrew.
+
+## Source code
+
+`source` has the source code of Clustal Omega, PRANK and DecentTree, and in the Linux and macOS
+packages also of MAFFT and Exonerate. Source code of the other files for Windows:
 MAFFT https://mafft.cbrc.jp/alignment/software/ · Exonerate https://github.com/nathanweeks/exonerate ·
 Cygwin and its tools https://cygwin.com · GCC https://gcc.gnu.org · MinGW-w64 https://www.mingw-w64.org
 

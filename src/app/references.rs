@@ -19,7 +19,8 @@ const GROUPS: &[(&str, &[Reference])] = &[
         &[
             r("Clustal Omega 1.2.4 (alignment)", "Sievers F, Wilm A, Dineen D, et al. (2011) Fast, scalable generation of high-quality protein multiple sequence alignments using Clustal Omega. Molecular Systems Biology 7: 539.", "https://doi.org/10.1038/msb.2011.75"),
             r("PRANK v.140603 (alignment)", "Löytynoja A, Goldman N (2008) Phylogeny-aware gap placement prevents errors in sequence alignment and evolutionary analysis. Science 320: 1632–1635.", "https://doi.org/10.1126/science.1158395"),
-            r("MAFFT 6.903 (PRANK's first alignment, for its guide tree)", "Katoh K, Toh H (2008) Recent developments in the MAFFT multiple sequence alignment program. Briefings in Bioinformatics 9: 286–298.", "https://doi.org/10.1093/bib/bbn013"),
+            r("MAFFT 6.903 on Windows (PRANK's first alignment, for its guide tree)", "Katoh K, Toh H (2008) Recent developments in the MAFFT multiple sequence alignment program. Briefings in Bioinformatics 9: 286–298.", "https://doi.org/10.1093/bib/bbn013"),
+            r("MAFFT 7.526 on Linux and macOS (the same)", "Katoh K, Standley DM (2013) MAFFT multiple sequence alignment software version 7: improvements in performance and usability. Molecular Biology and Evolution 30: 772–780.", "https://doi.org/10.1093/molbev/mst010"),
             r("Exonerate (PRANK's alignment anchors)", "Slater GSC, Birney E (2005) Automated generation of heuristics for biological sequence comparison. BMC Bioinformatics 6: 31.", "https://doi.org/10.1186/1471-2105-6-31"),
             r("DecentTree 1.0.0 (trees from distances)", "Wang W, Barbetti J, Wong T, et al. (2023) DecentTree: scalable neighbour-joining for the genomic era. Bioinformatics 39: btad536.", "https://doi.org/10.1093/bioinformatics/btad536"),
         ],
