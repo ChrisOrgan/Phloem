@@ -1,6 +1,12 @@
-//! Phloem: a fast plain-text editor for biological sequence files.
+//! Phloem: a fast plain-text editor with added support for Nexus & sequence formats.
 
 pub mod app;
+pub mod blast;
 pub mod cli;
+pub mod encoding;
+pub mod lint;
+pub mod programs;
 pub mod seq;
+pub mod spell;
 pub mod text;
+pub mod updates;

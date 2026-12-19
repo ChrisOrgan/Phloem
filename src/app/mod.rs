@@ -1,8 +1,21 @@
 //! The desktop application: tabs, menus, dialogs and background jobs.
 
 mod aln_view;
+mod blast_window;
 mod editor;
+mod extras;
+mod problems;
+mod fonts;
+mod lines;
+mod name_windows;
+mod nexus_window;
+mod print;
+mod program_windows;
+mod references;
+mod section_window;
 mod style;
+mod syntax;
+mod tree_view;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,11 +27,19 @@ use regex::bytes::{Regex, RegexBuilder};
 
 use aln_view::AlnView;
 use editor::{EditorState, Highlight};
+use lines::{CaseOp, LineOp};
+use tree_view::TreeView;
 
+use crate::encoding::{self, Encoding};
+use crate::seq::labels;
+use crate::seq::nexus_sections;
 use crate::seq::alphabet::{guess_type, iupac_motif_regex, SeqType, GENETIC_CODES};
+use crate::seq::convert::{self, Names};
 use crate::seq::formats::{self, Format};
-use crate::seq::ops::{self, AlnOp, SeqOp};
+use crate::seq::ops::{self, Absent, AlnOp, SeqOp, SortBy};
 use crate::seq::stats::{self, Distance};
+use crate::programs::{Locations, Tool};
+use crate::spell;
 use crate::text::{Document, EditKind, Text};
 
 /// Text transforms on more than this many bytes run in the background.
@@ -32,16 +53,86 @@ pub struct Settings {
     pub font_size: f32,
     pub dark: bool,
     pub color_residues: bool,
+    /// Color brackets in pairs, and mark the pair at the cursor.
+    pub brackets: bool,
     pub line_numbers: bool,
     pub recent: Vec<PathBuf>,
     pub genetic_code: u8,
     pub frame: u8,
     pub gappy: f32,
+    pub syntax: bool,
+    pub current_line: bool,
+    pub tab_width: usize,
+    pub soft_tabs: bool,
+    pub auto_indent: bool,
+    pub column_mode: bool,
+    /// Labels of encodings: for new files, and for files that are not Unicode.
+    pub new_encoding: String,
+    pub fallback_encoding: String,
+    /// Open the files of the last session at startup.
+    pub reopen_files: bool,
+    /// Where Clustal Omega, PRANK and DecentTree are, if not those included.
+    pub programs: Locations,
+    pub session: Vec<PathBuf>,
+    /// Name of the color theme, one of `style::THEMES`.
+    pub theme: String,
+    /// Fonts for the text, and for menus and windows, if not Phloem's own.
+    pub text_font: Option<fonts::Choice>,
+    pub ui_font: Option<fonts::Choice>,
+    /// Look for mistakes in sequence, NEXUS and tree files while they are edited.
+    pub check_files: bool,
+    pub spelling: spell::Options,
+    pub print: print::Options,
+    /// Look for a newer version at startup; when that was last done (Unix time).
+    pub auto_update: bool,
+    pub update_asked: u64,
+    /// A newer version the user does not want to hear of.
+    pub skip_version: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { font_size: 14.0, dark: false, color_residues: true, line_numbers: true, recent: Vec::new(), genetic_code: 1, frame: 0, gappy: 0.5 }
+        Settings {
+            font_size: 14.0,
+            dark: false,
+            color_residues: true,
+            brackets: true,
+            line_numbers: true,
+            recent: Vec::new(),
+            genetic_code: 1,
+            frame: 0,
+            gappy: 0.5,
+            syntax: true,
+            current_line: true,
+            tab_width: 4,
+            soft_tabs: false,
+            auto_indent: true,
+            column_mode: false,
+            new_encoding: Encoding::UTF8.label(),
+            fallback_encoding: Encoding::WINDOWS_1252.label(),
+            reopen_files: false,
+            programs: Locations::default(),
+            session: Vec::new(),
+            theme: style::THEMES[0].into(),
+            text_font: None,
+            ui_font: None,
+            check_files: true,
+            spelling: Default::default(),
+            print: Default::default(),
+            auto_update: true,
+            update_asked: 0,
+            skip_version: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    fn new_encoding(&self) -> Encoding {
+        Encoding::from_label(&self.new_encoding).unwrap_or(Encoding::UTF8)
+    }
+
+    fn fallback(&self) -> Encoding {
+        Encoding::from_label(&self.fallback_encoding).unwrap_or(Encoding::WINDOWS_1252)
     }
 }
 
@@ -49,12 +140,15 @@ impl Default for Settings {
 pub enum View {
     Text,
     Alignment,
+    Tree,
 }
 
 struct Loading {
     progress: Arc<AtomicUsize>,
     total: usize,
     rx: Receiver<std::io::Result<Document>>,
+    /// Reading an open file again in another encoding: if it fails, the tab stays.
+    reopen: bool,
 }
 
 pub struct Tab {
@@ -69,10 +163,12 @@ pub struct Tab {
     editor: EditorState,
     view: View,
     aln: Option<AlnView>,
+    tree: Option<TreeView>,
     loading: Option<Loading>,
     /// FASTA line width to use when writing this file back (0: unwrapped).
     fasta_width: usize,
     record_info: Option<(usize, u64, String)>,
+    checked: problems::Checked,
     /// Give the view keyboard focus on the next frame.
     focus: bool,
 }
@@ -91,9 +187,11 @@ impl Tab {
             editor: EditorState::default(),
             view: View::Text,
             aln: None,
+            tree: None,
             loading: None,
             fasta_width: 60,
             record_info: None,
+            checked: Default::default(),
             focus: true,
         };
         t.detect();
@@ -115,12 +213,137 @@ impl Tab {
         self.seq_type = match self.format {
             Format::Fastq => guess_type(lines.iter().skip(1).step_by(4).copied()),
             Format::Fasta | Format::Plain => guess_type(lines.iter().filter(|l| !l.starts_with(b">")).copied()),
+            f if f.is_code() || f == Format::Newick => SeqType::Dna,
             // Matrix formats: names would skew the guess, so read the sequences.
             _ => match formats::parse(head, self.format) {
                 Ok(a) if !a.is_empty() => a.seq_type(),
                 _ => guess_type(lines.iter().skip(1).copied()),
             },
         };
+    }
+
+    /// File name to offer for a tab that has no file yet.
+    fn suggested_name(&self) -> String {
+        let ext = self.format.extension();
+        if Path::new(&self.name).extension().map_or(false, |e| e.eq_ignore_ascii_case(ext)) {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.name, ext)
+        }
+    }
+
+    /// The sequences to convert: the alignment view with its edits, or the text.
+    fn convert_source(&self, whole: bool) -> Option<Source> {
+        match &self.aln {
+            Some(v) if self.view == View::Alignment => {
+                if whole {
+                    full_matrix(&self.doc.to_vec(), v).map(Source::Alignment)
+                } else {
+                    Some(Source::Alignment(v.aln.clone()))
+                }
+            }
+            _ => Some(Source::Text(self.doc.snapshot())),
+        }
+    }
+
+    /// Applies a line operation to the selected lines, or to every line or the current
+    /// one. `Err` holds the work if it is too big to do here.
+    fn line_op(&mut self, op: LineOp) -> Result<String, Background> {
+        let (doc, st) = (&mut self.doc, &mut self.editor);
+        let last = doc.newlines();
+        let (a, b) = st.selection();
+        let block = st.block;
+        let (mut l0, mut l1) = match block {
+            Some(b) => (b.lines().0.min(last), b.lines().1.min(last)),
+            // A selection that ends at the start of a line does not include that line.
+            None if a != b => {
+                let (x, y) = (doc.line_of(a), doc.line_of(b));
+                (x, if y > x && doc.line_start(y) == b { y - 1 } else { y })
+            }
+            None if op.whole_file() => (0, last),
+            None => (doc.line_of(a), doc.line_of(a)),
+        };
+        let (first, count) = (l0, l1 - l0 + 1);
+        let nothing = Ok(format!("{}: nothing to do", op.label()));
+        match op {
+            LineOp::Join if l0 == l1 => l1 += 1,
+            LineOp::MoveUp if l0 == 0 => return nothing,
+            LineOp::MoveUp => l0 -= 1,
+            LineOp::MoveDown => l1 += 1,
+            _ => {}
+        }
+        // The empty line after a final line break is not a line to join or pass.
+        if l1 > last || (l1 == last && matches!(op, LineOp::Join | LineOp::MoveDown) && doc.line_start(l1) == doc.len()) {
+            return nothing;
+        }
+        let mut s = doc.line_start(l0);
+        let e = if l1 < last { doc.line_start(l1 + 1) } else { doc.len() };
+        if op == LineOp::Delete && l1 == last && l0 > 0 {
+            s = doc.line_end(l0 - 1); // and the break before the last line
+        }
+        let cols = block.map(|b| b.cols()).filter(|c| c.0 < c.1);
+        let crlf = doc.uses_crlf();
+        if e - s > SYNC_LIMIT {
+            return Err(Background { start: s, end: e, select: a != b, f: Box::new(move |t| op.apply(t, crlf, cols)) });
+        }
+        let src = doc.slice(s, e);
+        let out = op.apply(&src, crlf, cols);
+        if out == src {
+            return nothing;
+        }
+        let breaks = |t: &[u8]| t.iter().filter(|&&b| b == b'\n').count();
+        let removed = breaks(&src).saturating_sub(breaks(&out));
+        // How far the selected lines move, in bytes and in lines.
+        let (shift, lines): (isize, isize) = match op {
+            LineOp::Duplicate => (out.len() as isize - src.len() as isize, count as isize),
+            LineOp::MoveUp => (s as isize - doc.line_start(first) as isize, -1),
+            LineOp::MoveDown => ((doc.line_end(l1) - doc.line_start(l1) + 1 + crlf as usize) as isize, 1),
+            _ => (0, 0),
+        };
+        let line = doc.line_of(st.cursor);
+        let (cursor, anchor) = (st.cursor, st.anchor);
+        doc.replace(s, e, &out, EditKind::Other);
+        if let Some(mut b) = block {
+            let last = doc.newlines();
+            for p in [&mut b.anchor, &mut b.head] {
+                p.0 = p.0.saturating_add_signed(lines).min(last);
+            }
+            st.set_block(doc, b);
+        } else if lines != 0 {
+            let to = |p: usize| p.saturating_add_signed(shift).min(doc.len());
+            st.select(to(anchor), to(cursor));
+        } else if op == LineOp::Delete || a == b {
+            let l = if op == LineOp::Delete { first } else { line };
+            st.set_cursor(doc.line_start(l.min(doc.newlines())));
+        } else {
+            st.select(s, s + out.len());
+        }
+        st.reveal = Some(false);
+        Ok(match op {
+            LineOp::RemoveDuplicates | LineOp::RemoveEmpty => format!("{}: {} removed", op.label(), stats::thousands(removed as u64)),
+            _ if count == 1 => op.label().to_string(),
+            _ => format!("{}: {} lines", op.label(), stats::thousands(count as u64)),
+        })
+    }
+
+    fn case_op(&mut self, op: CaseOp) -> Result<String, Background> {
+        let (a, b) = self.editor.selection();
+        if self.editor.block.is_some() {
+            editor::map_block(&mut self.doc, &mut self.editor, |s| op.apply(s));
+        } else if a == b {
+            return Ok("Select the text to change first".into());
+        } else if b - a > SYNC_LIMIT {
+            return Err(Background { start: a, end: b, select: true, f: Box::new(move |t| op.apply(t)) });
+        } else {
+            let src = self.doc.slice(a, b);
+            let out = op.apply(&src);
+            if out != src {
+                self.doc.replace(a, b, &out, EditKind::Other);
+                self.editor.select(a, a + out.len());
+                self.editor.reveal = None;
+            }
+        }
+        Ok(format!("Changed to {}", op.label()))
     }
 
     fn dirty(&self) -> bool {
@@ -140,6 +363,9 @@ impl Tab {
     /// Recomputes what the highlighter needs when the text changed.
     fn refresh_highlight(&mut self, color: bool) {
         self.hl.color_residues = color;
+        if self.hl.format != Some(self.format) {
+            self.hl.state_cache.take();
+        }
         self.hl.format = Some(self.format);
         self.hl.seq_type = Some(self.seq_type);
         if self.hl_version == Some(self.doc.version) {
@@ -163,54 +389,150 @@ impl Tab {
         if !v.dirty {
             return;
         }
-        let a = &v.aln;
         if self.format == Format::Nexus {
-            // Replace only the DATA / CHARACTERS block, keeping trees, sets and the rest.
+            // Rewrite only the MATRIX (and NTAX / NCHAR and changed labels), keeping FORMAT,
+            // comments, trees and other blocks as they are. A view of one block is
+            // first put back into the full matrix.
             let text = self.doc.to_vec();
-            let re = Regex::new(r"(?is)BEGIN\s+(DATA|CHARACTERS)\s*;.*?\bEND(BLOCK)?\s*;").unwrap();
-            if let Some(m) = re.find(&text) {
-                let block = formats::write_nexus(a);
-                let block = &block[b"#NEXUS\n\n".len()..];
-                let block = block.strip_suffix(b"\n").unwrap_or(block);
-                self.doc.replace(m.start(), m.end(), block, EditKind::Other);
+            let full = full_matrix(&text, v);
+            if let Some((s, e, bytes)) = full.and_then(|a| formats::nexus_matrix_edit(&text, &a, self.doc.uses_crlf())) {
+                // New names go wherever the file lists taxa, as in its trees.
+                let renames = v.renames();
+                let (s, e, bytes) = if renames.is_empty() {
+                    (s, e, bytes)
+                } else {
+                    let whole = [&text[..s], &bytes, &text[e..]].concat();
+                    let whole = labels::rename_taxa(&whole, &renames).unwrap_or(whole);
+                    nexus_sections::smallest(&self.doc, (0, text.len(), whole))
+                };
+                self.doc.replace(s, e, &bytes, EditKind::Other);
                 v.source_version = self.doc.version;
                 v.dirty = false;
+                v.names_written();
+                if let Some(b) = v.block.as_mut() {
+                    // Lines and columns of the blocks may have moved.
+                    if let Ok(full) = formats::parse_nexus(&self.doc.to_vec()) {
+                        (b.start, b.end) = full.block_range(b.index);
+                        b.lines = full.blocks.iter().map(|x| x.lines).collect();
+                    }
+                    v.rows_merged();
+                }
                 return;
             }
         }
-        let bytes = formats::write(a, self.format, self.fasta_width);
+        if v.block.is_some() {
+            // Never write one block over the whole file.
+            v.message = Some("Could not write the block back into the NEXUS matrix".into());
+            return;
+        }
+        let bytes = formats::write(&v.aln, self.format, self.fasta_width);
         let bytes = if self.doc.uses_crlf() { String::from_utf8_lossy(&bytes).replace('\n', "\r\n").into_bytes() } else { bytes };
         self.doc.replace(0, self.doc.len(), &bytes, EditKind::Other);
         v.source_version = self.doc.version;
         v.dirty = false;
     }
 
-    /// Makes sure the alignment view reflects the current text.
+    /// Moves the text cursor to the cell under the alignment cursor (NEXUS, FASTA), so
+    /// the text view opens where the editing was.
+    fn cursor_to_text(&mut self) {
+        let Some(v) = &self.aln else { return };
+        if !matches!(self.format, Format::Nexus | Format::Fasta) || self.doc.len() > (64 << 20) {
+            return;
+        }
+        let text = self.doc.to_vec();
+        let Ok(full) = formats::parse(&text, self.format) else { return };
+        let (r, c) = v.cursor;
+        let c = c + v.block.as_ref().map_or(0, |b| b.start);
+        if let Some(off) = formats::cell_offset(&text, self.format, &full, r, c) {
+            self.editor.set_cursor(off);
+        }
+    }
+
+    /// Moves the alignment cursor to the cell under the text cursor (NEXUS, FASTA).
+    fn cursor_to_aln(&mut self) {
+        if !matches!(self.format, Format::Nexus | Format::Fasta) || self.doc.len() > (64 << 20) {
+            return;
+        }
+        let text = self.doc.to_vec();
+        let Ok(full) = formats::parse(&text, self.format) else { return };
+        let Some((r, c)) = formats::cell_at(&text, self.format, &full, self.editor.cursor) else { return };
+        let Some(v) = self.aln.as_mut() else { return };
+        let c = match &v.block {
+            Some(b) if c >= b.start && c < b.end.max(b.start + 1) => c - b.start,
+            Some(_) => return,
+            None => c,
+        };
+        v.goto((r, c));
+    }
+
+    /// Reads the trees, if the text changed since the last time.
+    fn ensure_tree(&mut self) -> Result<(), String> {
+        if self.tree.as_ref().map_or(false, |v| v.source_version == self.doc.version) {
+            return Ok(());
+        }
+        if !matches!(self.format, Format::Newick | Format::Nexus) {
+            return Err(format!("The tree view shows Newick trees and NEXUS files with trees. This is a {} file.", self.format.name()));
+        }
+        if self.doc.len() > ALN_LIMIT {
+            return Err("This file is too large for the tree view (limit 1 GB)".into());
+        }
+        let v = TreeView::new(&String::from_utf8_lossy(&self.doc.to_vec()), self.doc.version)?;
+        self.tree = Some(match &self.tree {
+            Some(old) => v.like(old),
+            None => v,
+        });
+        Ok(())
+    }
+
+    /// Makes sure the alignment view reflects the current text. A NEXUS matrix in
+    /// interleaved blocks shows only the block the text cursor is in.
     fn ensure_aln(&mut self) -> Result<(), String> {
+        let cursor_line = self.doc.line_of(self.editor.cursor);
         if let Some(v) = &self.aln {
-            if v.source_version == self.doc.version {
+            let same_block = v.block.as_ref().map_or(true, |b| b.lines.iter().rposition(|l| l.0 <= cursor_line).unwrap_or(0) == b.index);
+            if v.source_version == self.doc.version && (same_block || v.dirty) {
                 return Ok(());
             }
         }
         if !Format::WRITABLE.contains(&self.format) {
             return Err(format!(
-                "The alignment view edits FASTA, PHYLIP, NEXUS and Clustal files. Use Alignment › Convert to open this {} file as one of those.",
+                "The alignment view edits FASTA, PHYLIP, NEXUS and Clustal files. This is a {} file; File › Convert can make one of those from it.",
                 self.format.name()
             ));
         }
         if self.doc.len() > ALN_LIMIT {
             return Err("This file is too large for the alignment view (limit 1 GB)".into());
         }
-        let a = formats::parse(&self.doc.to_vec(), self.format).map_err(|e| e.0)?;
-        if a.is_empty() {
+        let full = formats::parse(&self.doc.to_vec(), self.format).map_err(|e| e.0)?;
+        if full.is_empty() {
             return Err("No sequences found".into());
         }
+        let (a, block) = if self.format == Format::Nexus && full.blocks.len() > 1 {
+            let k = full.block_at_line(cursor_line);
+            let (start, end) = full.block_range(k);
+            let label = full.blocks[k].comments.join(" ");
+            let lines = full.blocks.iter().map(|b| b.lines).collect();
+            (full.block_alignment(k), Some(aln_view::BlockRef { index: k, start, end, lines, label }))
+        } else {
+            (full, None)
+        };
+        let same = match (&self.aln, &block) {
+            (Some(old), Some(b)) => old.block.as_ref().map_or(false, |o| o.index == b.index),
+            (Some(old), None) => old.block.is_none(),
+            _ => false,
+        };
+        let seq_type = if block.is_some() { a.seq_type() } else { self.seq_type };
         let mut v = AlnView::new(a, self.doc.version);
-        if let Some(old) = &self.aln {
+        if let (true, Some(old)) = (same, &self.aln) {
             v.cursor = old.cursor;
             v.anchor = old.anchor;
         }
-        v.seq_type = self.seq_type;
+        if let Some(b) = &block {
+            v.message = Some(format!("Showing block {} of {}{}", b.index + 1, b.lines.len(), if b.label.is_empty() { String::new() } else { format!(": {}", b.label) }));
+        }
+        v.block = block;
+        v.seq_type = seq_type;
+        v.nexus = self.format == Format::Nexus;
         self.aln = Some(v);
         Ok(())
     }
@@ -248,9 +570,24 @@ impl Tab {
     }
 }
 
+/// A change to `start..end` of the text that is too big for the interface thread.
+struct Background {
+    start: usize,
+    end: usize,
+    /// Select the result.
+    select: bool,
+    f: Box<dyn FnOnce(&[u8]) -> Vec<u8> + Send>,
+}
+
 enum JobOut {
     Report { title: String, text: String, format: Format },
     Replace { tab: u64, version: u64, start: usize, end: usize, bytes: Vec<u8>, label: String, select: bool },
+    Converted { title: String, bytes: Vec<u8>, format: Format, notes: Vec<String> },
+    /// Files were saved: a heading and what to say about them.
+    Saved { title: String, notes: Vec<String> },
+    Aligned(Box<program_windows::Aligned>),
+    Tree { title: String, newick: String, notes: Vec<String> },
+    Blast(Box<blast_window::Results>),
     Error(String),
 }
 
@@ -259,6 +596,9 @@ struct Job {
     progress: Arc<AtomicUsize>,
     total: usize,
     rx: Receiver<JobOut>,
+    /// For other programs: set to stop it, and when it started.
+    stop: Option<(Arc<std::sync::atomic::AtomicBool>, std::time::Instant)>,
+    blast: Option<blast_window::Running>,
 }
 
 #[derive(Default)]
@@ -305,6 +645,24 @@ impl FindState {
 #[derive(Clone)]
 enum Action {
     New,
+    Status(String),
+    /// Opens a Newick tree in a new tab.
+    TreeTab(String),
+    /// Open the windows that align sequences and make a tree.
+    AlignWindow,
+    BlastWindow,
+    BlastResults,
+    BlastProgress,
+    TreeWindow,
+    /// Open the windows that change names of sequences and label columns.
+    ChangeNames,
+    LabelColumns,
+    /// Opens the window that makes a NEXUS file.
+    NewNexus,
+    /// Sections of the NEXUS file, counted from 0.
+    EditSection(usize),
+    AddSection(&'static str),
+    RemoveSection(usize),
     Open,
     OpenPath(PathBuf),
     Save,
@@ -325,19 +683,228 @@ enum Action {
     Aln(AlnOp),
     DeleteColumns,
     DeleteRows,
+    /// Opens the dialog that removes sequences with too much missing data.
+    Prune,
     SeqStats,
     AlnStats,
     Distances(Distance),
     Consensus(bool),
-    Convert(Format),
+    /// Opens the window that converts to another sequence format.
+    Convert,
+    /// Converts the open tab as that window says.
+    RunConvert,
     SetFormat(Format),
     Zoom(f32),
     Example(usize),
+    Line(LineOp),
+    Case(CaseOp),
+    /// Use this encoding when saving.
+    SetEncoding(Encoding),
+    /// Read the file again in this encoding.
+    Reopen(Encoding),
+    Settings,
+    Print,
+    NextMisspelled,
+    /// Shows or hides the list.
+    ShowProblems,
+    NextProblem(bool),
+    GoToProblem(usize),
+    FixProblem(usize),
+    /// Accept a word from now on, or until Phloem closes.
+    AddWord(String),
+    IgnoreWord(String),
+    CheckUpdates,
+}
+
+/// Which cells the incomplete-sequence filter counts.
+#[derive(Clone, Copy, PartialEq)]
+enum Count {
+    Both,
+    Missing,
+    Gaps,
+}
+
+/// State of the "Remove incomplete sequences" dialog.
+struct Prune {
+    tab: u64,
+    percent: f64,
+    count: Count,
+    /// Measure over every block of a NEXUS matrix rather than the one shown.
+    whole: bool,
+    /// Counts per sequence and the number of columns, for (document, edits, whole).
+    cache: Option<((u64, u64, bool), Vec<Absent>, usize)>,
+}
+
+impl Prune {
+    /// Percentage of absent cells per sequence.
+    fn percentages(&self) -> Vec<f64> {
+        let Some((_, rows, ncol)) = &self.cache else { return Vec::new() };
+        rows.iter()
+            .map(|r| {
+                let n = match self.count {
+                    Count::Both => r.missing + r.gaps,
+                    Count::Missing => r.missing,
+                    Count::Gaps => r.gaps,
+                };
+                n as f64 * 100.0 / (*ncol).max(1) as f64
+            })
+            .collect()
+    }
+}
+
+/// State of the "Convert" window.
+struct Convert {
+    tab: u64,
+    to: Format,
+    options: convert::Options,
+    scope: Scope,
+    /// Number of interleaved blocks in a NEXUS matrix.
+    blocks: usize,
+    /// With `Scope::Each`: leave out sequences with no data in a block.
+    drop_empty: bool,
+}
+
+/// What to do with the interleaved blocks of a NEXUS matrix.
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    /// Join them in one file.
+    Joined,
+    /// Save each as a file.
+    Each,
+    /// Only the one in the alignment view.
+    Shown,
+}
+
+/// Where a conversion reads its sequences.
+enum Source {
+    Text(Text),
+    Alignment(formats::Alignment),
+}
+
+/// The whole matrix with the view's edits in it, rows in the view's order. `text` is
+/// the document the view was read from.
+fn full_matrix(text: &[u8], v: &AlnView) -> Option<formats::Alignment> {
+    match &v.block {
+        Some(b) => formats::parse_nexus(text).ok().map(|full| formats::merge_block(&full, &v.aln, b.start, b.end)),
+        None => Some(v.aln.clone()),
+    }
+}
+
+/// Sort orders. `at` is the alignment cursor and the selected rows, when there are any.
+fn sort_menu(ui: &mut egui::Ui, at: Option<((usize, usize), (usize, usize))>, actions: &mut Vec<Action>) {
+    let mut item = |ui: &mut egui::Ui, op: AlnOp| {
+        if ui.button(op.label()).clicked() {
+            actions.push(Action::Aln(op));
+            ui.close_menu();
+        }
+    };
+    for (by, descending) in [
+        (SortBy::Name, false),
+        (SortBy::Name, true),
+        (SortBy::Data, true),
+        (SortBy::Data, false),
+        (SortBy::Gaps, false),
+        (SortBy::Gaps, true),
+        (SortBy::Gc, true),
+        (SortBy::Gc, false),
+    ] {
+        item(ui, AlnOp::Sort(by, descending));
+    }
+    ui.separator();
+    if let Some(((r, c), (r0, r1))) = at {
+        item(ui, AlnOp::Sort(SortBy::Similarity(r), true));
+        item(ui, AlnOp::Sort(SortBy::Column(c), false));
+        item(ui, AlnOp::Sort(SortBy::Column(c), true));
+        item(ui, AlnOp::MoveToTop(r0, r1));
+    }
+    item(ui, AlnOp::ReverseOrder);
+}
+
+/// Line operations, for the Edit menu and the right-click menu.
+fn line_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    let mut item = |ui: &mut egui::Ui, op: LineOp| {
+        let key = match op {
+            LineOp::Duplicate => "Ctrl+D",
+            LineOp::Delete => "Ctrl+Shift+K",
+            LineOp::MoveUp => "Alt+↑",
+            LineOp::MoveDown => "Alt+↓",
+            LineOp::Join => "Ctrl+J",
+            _ => "",
+        };
+        if ui.add(egui::Button::new(op.label()).shortcut_text(key)).clicked() {
+            actions.push(Action::Line(op));
+            ui.close_menu();
+        }
+    };
+    note(ui, "Selected lines, or the whole file");
+    for op in LineOp::SORTS {
+        item(ui, op);
+    }
+    item(ui, LineOp::Reverse);
+    ui.separator();
+    for op in [LineOp::RemoveDuplicates, LineOp::RemoveEmpty, LineOp::TrimEnd, LineOp::Trim] {
+        item(ui, op);
+    }
+    ui.separator();
+    note(ui, "Selected lines, or the current line");
+    for op in [LineOp::Duplicate, LineOp::Delete, LineOp::MoveUp, LineOp::MoveDown, LineOp::Join] {
+        item(ui, op);
+    }
+}
+
+fn case_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    for op in CaseOp::ALL {
+        if op == CaseOp::Snake {
+            ui.separator();
+        }
+        let key = match op {
+            CaseOp::Upper => "Ctrl+Shift+U",
+            CaseOp::Lower => "Ctrl+U",
+            _ => "",
+        };
+        if ui.add(egui::Button::new(op.label()).shortcut_text(key)).clicked() {
+            actions.push(Action::Case(op));
+            ui.close_menu();
+        }
+    }
+}
+
+/// The encodings by group, with `current` marked. Returns the one clicked.
+fn encoding_menu(ui: &mut egui::Ui, current: Encoding) -> Option<Encoding> {
+    let mut chosen = None;
+    for (i, (group, list)) in encoding::GROUPS.iter().enumerate() {
+        let mut items = |ui: &mut egui::Ui| {
+            for &e in *list {
+                if radio_row(ui, e == current, &e.label()).clicked() {
+                    chosen = Some(e);
+                    ui.close_menu();
+                }
+            }
+        };
+        if i == 0 {
+            items(ui);
+            ui.separator();
+        } else {
+            menu(ui, group, 0.0, items);
+        }
+    }
+    chosen
 }
 
 enum Confirm {
+    /// Reopen the tab with this id, losing its edits.
+    Reopen(u64, Encoding),
     Close(usize),
     Quit,
+}
+
+/// Pages of the Settings window.
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Look,
+    Editing,
+    Spelling,
+    Files,
 }
 
 pub struct PhloemApp {
@@ -349,8 +916,22 @@ pub struct PhloemApp {
     find: FindState,
     goto: Option<String>,
     translate: bool,
+    prune: Option<Prune>,
+    convert: Option<Convert>,
+    /// What the last conversion changed or left out: file name and notes.
+    notes: Option<(String, Vec<String>)>,
+    nexus: nexus_window::NexusWindow,
+    section: Option<section_window::SectionWindow>,
+    programs: program_windows::Programs,
+    blast: blast_window::Blast,
     about: bool,
+    /// The logo in the About window, and whether it is the one for dark themes.
+    logo: Option<(bool, egui::TextureHandle)>,
+    references: bool,
     shortcuts: bool,
+    show_settings: bool,
+    settings_page: Page,
+    extras: extras::Extras,
     confirm: Option<Confirm>,
     allow_quit: bool,
     status: String,
@@ -361,7 +942,16 @@ const EXAMPLES: &[(&str, &[u8])] = &[
     ("demo_alignment.nex", include_bytes!("../../examples/demo_alignment.nex")),
     ("demo_proteins.fasta", include_bytes!("../../examples/demo_proteins.fasta")),
     ("demo_reads.fastq", include_bytes!("../../examples/demo_reads.fastq")),
+    ("morphology_template.nex", include_bytes!("../../examples/morphology_template.nex")),
 ];
+
+/// The logo, drawn for a dark or a light background.
+fn load_logo(ctx: &egui::Context, dark: bool) -> egui::TextureHandle {
+    let png: &[u8] = if dark { include_bytes!("../../assets/logo/logo-on-dark.png") } else { include_bytes!("../../assets/logo/logo-on-light.png") };
+    let d = eframe::icon_data::from_png_bytes(png).expect("the logo is a valid PNG");
+    let image = egui::ColorImage::from_rgba_unmultiplied([d.width as usize, d.height as usize], &d.rgba);
+    ctx.load_texture("logo", image, egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR })
+}
 
 fn shortcut(m: Modifiers, k: Key) -> KeyboardShortcut {
     KeyboardShortcut::new(m, k)
@@ -376,13 +966,6 @@ impl PhloemApp {
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        // Arrows and a few other symbols are only in the monospace font: use it as a
-        // fallback for the interface font too.
-        let mut fonts = egui::FontDefinitions::default();
-        if let Some(p) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            p.push("Hack".to_owned());
-        }
-        cc.egui_ctx.set_fonts(fonts);
         let mut app = PhloemApp {
             tabs: Vec::new(),
             active: 0,
@@ -392,24 +975,51 @@ impl PhloemApp {
             find: FindState { both_strands: true, ..Default::default() },
             goto: None,
             translate: false,
+            prune: None,
+            convert: None,
+            notes: None,
+            nexus: Default::default(),
+            section: None,
+            programs: Default::default(),
+            blast: Default::default(),
             about: false,
+            logo: None,
+            references: false,
             shortcuts: false,
+            show_settings: false,
+            settings_page: Page::Look,
+            extras: Default::default(),
             confirm: None,
             allow_quit: false,
             status: String::new(),
+        };
+        let files = if files.is_empty() && app.settings.reopen_files {
+            app.settings.session.iter().filter(|p| p.exists()).cloned().collect()
+        } else {
+            files
         };
         for f in files {
             app.open_path(f);
         }
         if app.tabs.is_empty() {
-            app.new_tab("Untitled".into(), Vec::new(), None);
+            app.new_file();
         }
+        app.extras_tick(&cc.egui_ctx);
         app
     }
 
     fn id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    fn new_file(&mut self) {
+        self.new_tab("Untitled".into(), Vec::new(), None);
+        let e = self.settings.new_encoding();
+        if let Some(t) = self.tabs.last_mut() {
+            t.doc.encoding = e;
+            t.doc.mark_saved();
+        }
     }
 
     fn new_tab(&mut self, name: String, bytes: Vec<u8>, format: Option<Format>) {
@@ -444,13 +1054,14 @@ impl PhloemApp {
         let (tx, rx) = channel();
         let p = progress.clone();
         let pc = path.clone();
+        let fallback = self.settings.fallback();
         std::thread::spawn(move || {
-            let _ = tx.send(Document::open(&pc, Some(&p)));
+            let _ = tx.send(Document::open_as(&pc, None, fallback, Some(&p)));
         });
         let id = self.id();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         let mut t = Tab::new(id, name, Some(path.clone()), Document::new());
-        t.loading = Some(Loading { progress, total: size.max(1) * 2, rx });
+        t.loading = Some(Loading { progress, total: size.max(1) * 2, rx, reopen: false });
         if self.tabs.len() == 1 && self.tabs[0].path.is_none() && self.tabs[0].doc.is_empty() && !self.tabs[0].doc.can_undo() {
             self.tabs.clear();
         }
@@ -469,11 +1080,25 @@ impl PhloemApp {
             if let Some(l) = &t.loading {
                 busy = true;
                 match l.rx.try_recv() {
-                    Ok(Ok(doc)) => {
+                    Ok(Ok(mut doc)) => {
+                        // What is cached for the old text must not be used for the new.
+                        doc.version = t.doc.version + 1;
                         t.doc = doc;
                         t.loading = None;
+                        t.aln = None;
+                        t.tree = None;
+                        t.view = View::Text;
+                        t.editor = EditorState::default();
                         t.detect();
-                        self.status = format!("Opened {} ({} lines, {})", t.name, stats::thousands(t.doc.line_count() as u64), human_size(t.doc.len()));
+                        self.status = if t.doc.decode_errors {
+                            format!("Some of {} is not valid {} and shows as '�'. Saving would lose it; try Encoding › Reopen as", t.name, t.doc.encoding.label())
+                        } else {
+                            format!("Opened {} ({} lines, {}, {})", t.name, stats::thousands(t.doc.line_count() as u64), human_size(t.doc.len()), t.doc.encoding.label())
+                        };
+                    }
+                    Ok(Err(e)) if l.reopen => {
+                        self.status = format!("Could not reopen {}: {}", t.name, e);
+                        t.loading = None;
                     }
                     Ok(Err(e)) => {
                         self.status = format!("Could not open {}: {}", t.name, e);
@@ -517,6 +1142,23 @@ impl PhloemApp {
                         }
                     }
                 }
+                JobOut::Converted { title, bytes, format, notes } => {
+                    self.status = format!("Converted to {}: {}", format.name(), title);
+                    self.notes = (!notes.is_empty()).then(|| (title.clone(), notes));
+                    self.new_tab(title, bytes, Some(format));
+                }
+                JobOut::Saved { title, notes } => {
+                    self.status = title.clone();
+                    self.notes = Some((title, notes));
+                }
+                JobOut::Aligned(r) => self.aligned(*r),
+                JobOut::Blast(r) => self.blast_finished(*r),
+                JobOut::Tree { title, newick, notes } => {
+                    self.status = format!("Tree made: {}", title);
+                    self.notes = Some((title.clone(), notes));
+                    self.new_tab(title, (newick + "\n").into_bytes(), Some(Format::Newick));
+                    self.set_view(View::Tree);
+                }
                 JobOut::Error(e) => self.status = e,
             }
         }
@@ -532,7 +1174,7 @@ impl PhloemApp {
         std::thread::spawn(move || {
             let _ = tx.send(f(&p));
         });
-        self.jobs.push(Job { label: label.into(), progress, total: total.max(1), rx });
+        self.jobs.push(Job { label: label.into(), progress, total: total.max(1), rx, stop: None, blast: None });
     }
 
     fn tab(&mut self) -> Option<&mut Tab> {
@@ -543,7 +1185,35 @@ impl PhloemApp {
 
     fn act(&mut self, a: Action) {
         match a {
-            Action::New => self.new_tab("Untitled".into(), Vec::new(), None),
+            Action::New => self.new_file(),
+            Action::Status(s) => self.status = s,
+            Action::TreeTab(t) => {
+                let name = self.tabs.get(self.active).map_or(String::new(), |t| t.name.clone());
+                let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                self.new_tab(format!("{}_tree.nwk", stem), (t + "\n").into_bytes(), Some(Format::Newick));
+                self.set_view(View::Tree);
+            }
+            Action::AlignWindow => self.programs.open_align(),
+            Action::TreeWindow => self.programs.open_tree(),
+            Action::ChangeNames | Action::LabelColumns => {
+                if let Some(v) = self.tab().filter(|t| t.view == View::Alignment).and_then(|t| t.aln.as_mut()) {
+                    if matches!(a, Action::ChangeNames) {
+                        v.open_names();
+                    } else {
+                        v.open_labels(if v.whole_rows() { 0 } else { v.block().2 });
+                    }
+                }
+            }
+            Action::BlastWindow => {
+                let row = self.tabs.get(self.active).and_then(|t| t.aln.as_ref()).map_or(0, |v| v.block().0);
+                self.blast.open(row);
+            }
+            Action::BlastResults => self.blast.show_results(),
+            Action::BlastProgress => self.blast.show_progress(),
+            Action::NewNexus => self.nexus.open = true,
+            Action::EditSection(k) => self.open_section(Ok(k)),
+            Action::AddSection(kind) => self.open_section(Err(kind)),
+            Action::RemoveSection(k) => self.remove_section(k),
             Action::Open => {
                 if let Some(files) = rfd::FileDialog::new().pick_files() {
                     for f in files {
@@ -586,6 +1256,7 @@ impl PhloemApp {
                         (View::Alignment, Some(v)) => v.select_all(),
                         _ => {
                             let n = t.doc.len();
+                            t.editor.block = None;
                             t.editor.anchor = 0;
                             t.editor.cursor = n;
                         }
@@ -628,6 +1299,11 @@ impl PhloemApp {
                     }
                 }
             }
+            Action::Prune => {
+                if let Some(t) = self.tab().filter(|t| t.view == View::Alignment) {
+                    self.prune = Some(Prune { tab: t.id, percent: 50.0, count: Count::Both, whole: true, cache: None });
+                }
+            }
             Action::SeqStats => self.seq_stats(),
             Action::AlnStats => {
                 if let Some((a, name)) = self.current_alignment() {
@@ -652,18 +1328,33 @@ impl PhloemApp {
                     self.new_tab(format!("Consensus – {}", name), formats::write_fasta(&c, 60), Some(Format::Fasta));
                 }
             }
-            Action::Convert(f) => {
-                if let Some((a, name)) = self.current_alignment() {
-                    let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(name);
-                    let width = self.tabs[self.active].fasta_width.max(60);
-                    self.new_tab(format!("{}.{}", stem, f.extension()), formats::write(&a, f, width), Some(f));
+            Action::Convert => {
+                if let Some(t) = self.tab() {
+                    let from = t.format;
+                    if from.is_code() || from == Format::Newick {
+                        self.status = format!("{} files hold no sequences to convert", from.name());
+                        return;
+                    }
+                    let mut options = convert::Options::for_source(from);
+                    if from == Format::Fasta {
+                        options.width = t.fasta_width;
+                    }
+                    let to = if from == Format::Fasta { Format::Nexus } else { Format::Fasta };
+                    let blocks = match &t.aln {
+                        Some(v) if t.view == View::Alignment => v.block.as_ref().map_or(1, |b| b.lines.len()),
+                        _ if from == Format::Nexus && t.doc.len() <= (64 << 20) => formats::parse_nexus(&t.doc.to_vec()).map_or(1, |a| a.blocks.len()),
+                        _ => 1,
+                    };
+                    self.convert = Some(Convert { tab: t.id, to, options, scope: Scope::Joined, blocks, drop_empty: true });
                 }
             }
+            Action::RunConvert => self.run_convert(),
             Action::SetFormat(f) => {
                 if let Some(t) = self.tab() {
                     t.sync_to_text();
                     t.format = f;
                     t.aln = None;
+                    t.tree = None;
                     t.view = View::Text;
                     t.hl_version = None;
                     let head = t.doc.slice(0, 256 << 10);
@@ -673,6 +1364,44 @@ impl PhloemApp {
             Action::Zoom(d) => {
                 self.settings.font_size = if d == 0.0 { 14.0 } else { (self.settings.font_size + d).clamp(7.0, 40.0) };
             }
+            Action::Line(op) => {
+                if let Some(t) = self.tab().filter(|t| t.view == View::Text) {
+                    let r = t.line_op(op);
+                    self.finish(op.label(), r);
+                }
+            }
+            Action::Case(op) => {
+                if let Some(t) = self.tab().filter(|t| t.view == View::Text) {
+                    let r = t.case_op(op);
+                    self.finish(op.label(), r);
+                }
+            }
+            Action::SetEncoding(e) => {
+                if let Some(t) = self.tab() {
+                    t.doc.encoding = e;
+                    self.status = format!("Will be saved as {}", e.label());
+                }
+            }
+            Action::Reopen(e) => {
+                if let Some(t) = self.tab().filter(|t| t.path.is_some()) {
+                    let (id, dirty) = (t.id, t.dirty());
+                    if dirty {
+                        self.confirm = Some(Confirm::Reopen(id, e));
+                    } else {
+                        self.reopen(id, e);
+                    }
+                }
+            }
+            Action::Settings => self.show_settings = true,
+            Action::Print => self.open_print(),
+            Action::NextMisspelled => self.next_misspelled(),
+            Action::ShowProblems => self.show_problems(),
+            Action::NextProblem(forward) => self.next_problem(forward),
+            Action::GoToProblem(k) => self.go_to_problem(k),
+            Action::FixProblem(k) => self.fix_problem(k),
+            Action::AddWord(w) => self.add_word(&w),
+            Action::IgnoreWord(w) => self.ignore_word(w),
+            Action::CheckUpdates => self.check_updates(),
             Action::Example(i) => {
                 let (name, bytes) = EXAMPLES[i];
                 let ext = Path::new(name).extension().and_then(|e| e.to_str());
@@ -686,11 +1415,95 @@ impl PhloemApp {
         }
     }
 
+    /// Converts in the background; the result opens in a new tab.
+    fn run_convert(&mut self) {
+        let Some(c) = self.convert.take() else { return };
+        let Some(t) = self.tabs.iter().find(|t| t.id == c.tab && t.loading.is_none()) else { return };
+        if t.doc.len() > ALN_LIMIT {
+            self.status = "This file is too large to convert here (limit 1 GB)".into();
+            return;
+        }
+        let Some(source) = t.convert_source(c.scope != Scope::Shown) else {
+            self.status = "Could not read the NEXUS matrix".into();
+            return;
+        };
+        let (from, to, options) = (t.format, c.to, c.options);
+        let stem = Path::new(&t.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t.name.clone());
+        let title = format!("{}.{}", stem, to.extension());
+        let dir = if c.scope == Scope::Each {
+            let mut d = rfd::FileDialog::new().set_title("Folder for the files");
+            if let Some(p) = t.path.as_ref().and_then(|p| p.parent()) {
+                d = d.set_directory(p);
+            }
+            match d.pick_folder() {
+                Some(d) => Some(d),
+                None => {
+                    self.convert = Some(c); // cancelled: back to the window
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.notes = None;
+        self.spawn(format!("Converting to {}", to.name()), 1, move |_| {
+            let a = match source {
+                Source::Alignment(a) => Ok(a),
+                Source::Text(t) => formats::parse(&t.to_vec(), from).map_err(|e| e.0),
+            };
+            if let Some(dir) = dir {
+                let saved = a.and_then(|a| convert::save_parts(&dir, &stem, to, convert::split(&a, from, to, &options, c.drop_empty)).map_err(|e| e.to_string()));
+                return match saved {
+                    Ok((files, notes)) => JobOut::Saved { title: format!("{} files saved in {}", files.len(), dir.display()), notes },
+                    Err(e) => JobOut::Error(format!("Could not save the files: {}", e)),
+                };
+            }
+            match a.and_then(|a| convert::convert(&a, from, to, &options)) {
+                Ok((bytes, notes)) => JobOut::Converted { title, bytes, format: to, notes },
+                Err(e) => JobOut::Error(format!("Not converted: {}", e)),
+            }
+        });
+    }
+
+    /// Reports a finished text change, or runs one in the background.
+    fn finish(&mut self, label: &'static str, r: Result<String, Background>) {
+        match r {
+            Ok(msg) => self.status = msg,
+            Err(b) => {
+                let t = &self.tabs[self.active];
+                let (tab, version, snap) = (t.id, t.doc.version, t.doc.snapshot());
+                self.spawn(label, 1, move |_| JobOut::Replace {
+                    tab,
+                    version,
+                    start: b.start,
+                    end: b.end,
+                    bytes: (b.f)(&snap.slice(b.start, b.end)),
+                    label: label.into(),
+                    select: b.select,
+                });
+            }
+        }
+    }
+
+    /// Reads a tab's file again in the given encoding.
+    fn reopen(&mut self, id: u64, encoding: Encoding) {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) else { return };
+        let Some(path) = t.path.clone() else { return };
+        let size = std::fs::metadata(&path).map_or(0, |m| m.len() as usize);
+        let progress = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = channel();
+        let p = progress.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Document::open_as(&path, Some(encoding), encoding, Some(&p)));
+        });
+        t.loading = Some(Loading { progress, total: size.max(1) * 2, rx, reopen: true });
+    }
+
     fn close(&mut self, i: usize) {
         if i < self.tabs.len() {
             self.tabs.remove(i);
             if self.tabs.is_empty() {
-                self.new_tab("Untitled".into(), Vec::new(), None);
+                self.new_file();
             }
             self.active = self.active.min(self.tabs.len() - 1);
         }
@@ -702,7 +1515,7 @@ impl PhloemApp {
         let path = match (&t.path, as_new) {
             (Some(p), false) => p.clone(),
             _ => {
-                let mut d = rfd::FileDialog::new().set_file_name(if t.path.is_some() { t.name.clone() } else { format!("{}.{}", t.name, t.format.extension()) });
+                let mut d = rfd::FileDialog::new().set_file_name(if t.path.is_some() { t.name.clone() } else { t.suggested_name() });
                 if let Some(dir) = t.path.as_ref().and_then(|p| p.parent()) {
                     d = d.set_directory(dir);
                 }
@@ -722,7 +1535,8 @@ impl PhloemApp {
                 }
                 self.status = format!("Saved {} ({}, {:.2} s)", path.display(), human_size(t.doc.len()), started.elapsed().as_secs_f32());
                 self.settings.recent.retain(|p| p != &path);
-                self.settings.recent.insert(0, path);
+                self.settings.recent.insert(0, path.clone());
+                self.dictionary_saved(&path);
             }
             Err(e) => self.status = format!("Could not save {}: {}", path.display(), e),
         }
@@ -730,19 +1544,34 @@ impl PhloemApp {
 
     fn set_view(&mut self, view: View) {
         let Some(t) = self.tab() else { return };
+        t.editor.block = None;
         match view {
             View::Text => {
+                let from_aln = t.view == View::Alignment;
                 t.sync_to_text();
+                if from_aln {
+                    t.cursor_to_text();
+                }
                 t.view = View::Text;
                 t.focus = true;
             }
             View::Alignment => match t.ensure_aln() {
                 Ok(()) => {
+                    if t.view == View::Text {
+                        t.cursor_to_aln();
+                    }
                     t.view = View::Alignment;
                     t.focus = true;
                 }
                 Err(e) => self.status = e,
             },
+            View::Tree => {
+                t.sync_to_text();
+                match t.ensure_tree() {
+                    Ok(()) => t.view = View::Tree,
+                    Err(e) => self.status = e,
+                }
+            }
         }
     }
 
@@ -846,7 +1675,26 @@ impl PhloemApp {
         }
         let v = t.aln.as_mut().unwrap();
         let mut msg = String::new();
-        v.edit_all(|a| msg = op.apply(a));
+        if let AlnOp::MoveToTop(..) = op {
+            let rows = v.selected_rows();
+            v.move_to(&rows, 0);
+            if t.view == View::Text {
+                t.sync_to_text();
+            }
+            return;
+        }
+        if v.block.is_some() && op == AlnOp::RemoveDuplicates {
+            // Removing a taxon removes it from every block, so every block must match.
+            let Some(mut full) = full_matrix(&t.doc.to_vec(), v) else { return };
+            full.ids = (0..full.len()).collect();
+            msg = op.apply(&mut full);
+            v.edit_all(|a| a.select_rows(&full.ids));
+        } else {
+            v.edit_all(|a| msg = op.apply(a));
+        }
+        if matches!(op, AlnOp::Sort(..) | AlnOp::ReverseOrder) {
+            v.goto((0, v.cursor.1));
+        }
         if t.view == View::Text {
             t.sync_to_text();
         }
@@ -888,7 +1736,7 @@ impl PhloemApp {
             }
         };
         let Some(t) = self.tabs.get_mut(self.active).filter(|t| t.loading.is_none()) else { return };
-        if t.view == View::Alignment {
+        if t.view != View::Text {
             t.sync_to_text();
             t.view = View::Text;
         }
@@ -970,6 +1818,7 @@ impl PhloemApp {
     // ---- UI -------------------------------------------------------------------------
 
     fn shortcuts(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let aln = self.tabs.get(self.active).map_or(false, |t| t.view == View::Alignment);
         ctx.input_mut(|i| {
             let mut c = |s: KeyboardShortcut, a: Action| {
                 if i.consume_shortcut(&s) {
@@ -983,6 +1832,12 @@ impl PhloemApp {
             c(shortcut(CMD, Key::F), Action::Find);
             c(shortcut(CMD, Key::H), Action::Find);
             c(shortcut(CMD, Key::G), Action::GoTo);
+            c(shortcut(CMD, Key::Comma), Action::Settings);
+            c(shortcut(CMD, Key::P), Action::Print);
+            c(shortcut(Modifiers::NONE, Key::F7), Action::NextMisspelled);
+            c(shortcut(Modifiers::SHIFT, Key::F8), Action::NextProblem(false));
+            c(shortcut(Modifiers::NONE, Key::F8), Action::NextProblem(true));
+            c(shortcut(cmd_shift(), Key::M), Action::ShowProblems);
             c(shortcut(CMD, Key::L), Action::GoTo);
             c(shortcut(Modifiers::SHIFT, Key::F3), Action::FindNext(false));
             c(shortcut(Modifiers::NONE, Key::F3), Action::FindNext(true));
@@ -990,7 +1845,9 @@ impl PhloemApp {
             c(shortcut(CMD, Key::Plus), Action::Zoom(1.0));
             c(shortcut(CMD, Key::Minus), Action::Zoom(-1.0));
             c(shortcut(CMD, Key::Num0), Action::Zoom(0.0));
-            c(shortcut(cmd_shift(), Key::R), Action::Seq(SeqOp::ReverseComplement));
+            if aln {
+                c(shortcut(cmd_shift(), Key::R), Action::Seq(SeqOp::ReverseComplement));
+            }
             c(shortcut(cmd_shift(), Key::A), Action::SetView(View::Alignment));
             c(shortcut(cmd_shift(), Key::T), Action::SetView(View::Text));
         });
@@ -1014,18 +1871,19 @@ impl PhloemApp {
         };
         let view = self.tabs.get(self.active).map(|t| t.view).unwrap_or(View::Text);
         egui::menu::bar(ui, |ui| {
-            ui.menu_button("File", |ui| {
+            menu(ui, "File", 0.0, |ui| {
                 item(ui, "New", Some(sc(CMD, Key::N)), Action::New, actions);
+                item(ui, "New NEXUS file…", None, Action::NewNexus, actions);
                 item(ui, "Open…", Some(sc(CMD, Key::O)), Action::Open, actions);
-                ui.menu_button("Open recent", |ui| {
+                menu(ui, "Open recent", 0.0, |ui| {
                     if self.settings.recent.is_empty() {
-                        ui.label("No recent files");
+                        note(ui, "No recent files");
                     }
                     for p in self.settings.recent.clone() {
                         item(ui, &p.display().to_string(), None, Action::OpenPath(p), actions);
                     }
                 });
-                ui.menu_button("Open example", |ui| {
+                menu(ui, "Open example", 0.0, |ui| {
                     for (i, (name, _)) in EXAMPLES.iter().enumerate() {
                         item(ui, name, None, Action::Example(i), actions);
                     }
@@ -1034,9 +1892,12 @@ impl PhloemApp {
                 item(ui, "Save", Some(sc(CMD, Key::S)), Action::Save, actions);
                 item(ui, "Save as…", Some(sc(cmd_shift(), Key::S)), Action::SaveAs, actions);
                 ui.separator();
+                item(ui, "Print…", Some(sc(CMD, Key::P)), Action::Print, actions);
+                item(ui, "Convert to another format…", None, Action::Convert, actions);
+                ui.separator();
                 item(ui, "Close tab", Some(sc(CMD, Key::W)), Action::Close(self.active), actions);
             });
-            ui.menu_button("Edit", |ui| {
+            menu(ui, "Edit", 0.0, |ui| {
                 item(ui, "Undo", Some(sc(CMD, Key::Z)), Action::Undo, actions);
                 item(ui, "Redo", Some(sc(CMD, Key::Y)), Action::Redo, actions);
                 ui.separator();
@@ -1046,93 +1907,156 @@ impl PhloemApp {
                 item(ui, "Find next", Some("F3".into()), Action::FindNext(true), actions);
                 item(ui, "Find previous", Some("Shift+F3".into()), Action::FindNext(false), actions);
                 item(ui, "Go to line…", Some(sc(CMD, Key::G)), Action::GoTo, actions);
+                ui.separator();
+                if view == View::Text {
+                    menu(ui, "Lines", 0.0, |ui| line_menu(ui, actions));
+                    menu(ui, "Change case", 0.0, |ui| case_menu(ui, actions));
+                    check_row(ui, &mut self.settings.column_mode, "Column selection").on_hover_text("Dragging selects a vertical block. Without this, hold Alt while dragging.");
+                    ui.separator();
+                    self.spelling_menu(ui, actions);
+                }
+                self.problems_menu(ui, actions);
+                ui.separator();
+                item(ui, "Settings…", Some(sc(CMD, Key::Comma)), Action::Settings, actions);
             });
-            ui.menu_button("View", |ui| {
-                if ui.radio(view == View::Text, "Text").clicked() {
+            menu(ui, "Encoding", 0.0, |ui| {
+                let Some(t) = self.tabs.get(self.active).filter(|t| t.loading.is_none()) else { return };
+                let now = t.doc.encoding;
+                note(ui, format!("Now: {}", now.label()));
+                menu(ui, "Convert to", 0.0, |ui| {
+                    note(ui, "Keeps the text; used at the next save");
+                    if let Some(e) = encoding_menu(ui, now) {
+                        actions.push(Action::SetEncoding(e));
+                    }
+                });
+                ui.add_enabled_ui(t.path.is_some(), |ui| {
+                    menu(ui, "Reopen as", 0.0, |ui| {
+                        note(ui, "If characters look wrong: reads the file again");
+                        if let Some(e) = encoding_menu(ui, now) {
+                            actions.push(Action::Reopen(e));
+                        }
+                    });
+                });
+            });
+            menu(ui, "View", 0.0, |ui| {
+                if radio_row(ui, view == View::Text, "Text").clicked() {
                     actions.push(Action::SetView(View::Text));
                     ui.close_menu();
                 }
-                if ui.radio(view == View::Alignment, "Alignment").clicked() {
+                if radio_row(ui, view == View::Alignment, "Alignment").clicked() {
                     actions.push(Action::SetView(View::Alignment));
                     ui.close_menu();
                 }
                 ui.separator();
-                ui.checkbox(&mut self.settings.color_residues, "Color residues");
-                ui.checkbox(&mut self.settings.line_numbers, "Line numbers");
-                ui.checkbox(&mut self.settings.dark, "Dark theme");
+                check_row(ui, &mut self.settings.color_residues, "Color residues");
+                check_row(ui, &mut self.settings.brackets, "Color bracket pairs");
+                check_row(ui, &mut self.settings.line_numbers, "Line numbers");
+                check_row(ui, &mut self.settings.dark, "Dark theme");
+                self.theme_menu(ui);
                 ui.separator();
                 item(ui, "Zoom in", Some(sc(CMD, Key::Plus)), Action::Zoom(1.0), actions);
                 item(ui, "Zoom out", Some(sc(CMD, Key::Minus)), Action::Zoom(-1.0), actions);
                 item(ui, "Actual size", Some(sc(CMD, Key::Num0)), Action::Zoom(0.0), actions);
             });
-            ui.menu_button("Sequence", |ui| {
-                ui.label(egui::RichText::new(if view == View::Alignment { "Applies to the selected sequences" } else { "Applies to the selection, or the whole file" }).weak().small());
-                item(ui, "Reverse complement", Some(sc(cmd_shift(), Key::R)), Action::Seq(SeqOp::ReverseComplement), actions);
-                item(ui, "Complement", None, Action::Seq(SeqOp::Complement), actions);
-                item(ui, "Reverse", None, Action::Seq(SeqOp::Reverse), actions);
-                ui.separator();
-                item(ui, "Translate…", None, Action::Translate, actions);
-                item(ui, "DNA → RNA (T → U)", None, Action::Seq(SeqOp::Transcribe), actions);
-                item(ui, "RNA → DNA (U → T)", None, Action::Seq(SeqOp::BackTranscribe), actions);
-                ui.separator();
-                item(ui, "Uppercase", None, Action::Seq(SeqOp::Upper), actions);
-                item(ui, "Lowercase", None, Action::Seq(SeqOp::Lower), actions);
-                item(ui, "Remove gaps", None, Action::Seq(SeqOp::Degap), actions);
-                item(ui, "Remove non-residue characters", None, Action::Seq(SeqOp::Clean), actions);
-                ui.separator();
-                ui.menu_button("FASTA line width", |ui| {
-                    for w in [60usize, 70, 80, 100] {
-                        item(ui, &format!("{} characters", w), None, Action::Rewrap(w), actions);
+            // The sequence and alignment tools belong to the alignment view.
+            if view == View::Alignment {
+                menu(ui, "Sequence", 340.0, |ui| {
+                    note(ui, "Applies to the selected sequences");
+                    item(ui, "Reverse complement", Some(sc(cmd_shift(), Key::R)), Action::Seq(SeqOp::ReverseComplement), actions);
+                    item(ui, "Complement", None, Action::Seq(SeqOp::Complement), actions);
+                    item(ui, "Reverse", None, Action::Seq(SeqOp::Reverse), actions);
+                    ui.separator();
+                    item(ui, "Translate…", None, Action::Translate, actions);
+                    item(ui, "DNA → RNA (T → U)", None, Action::Seq(SeqOp::Transcribe), actions);
+                    item(ui, "RNA → DNA (U → T)", None, Action::Seq(SeqOp::BackTranscribe), actions);
+                    ui.separator();
+                    item(ui, "Uppercase", None, Action::Seq(SeqOp::Upper), actions);
+                    item(ui, "Lowercase", None, Action::Seq(SeqOp::Lower), actions);
+                    item(ui, "Remove gaps", None, Action::Seq(SeqOp::Degap), actions);
+                    item(ui, "Remove non-residue characters", None, Action::Seq(SeqOp::Clean), actions);
+                    ui.separator();
+                    menu(ui, "FASTA line width", 0.0, |ui| {
+                        for w in [60usize, 70, 80, 100] {
+                            item(ui, &format!("{} characters", w), None, Action::Rewrap(w), actions);
+                        }
+                        item(ui, "One line per sequence", None, Action::Rewrap(0), actions);
+                    });
+                    item(ui, "Sequence statistics", None, Action::SeqStats, actions);
+                });
+                menu(ui, "Alignment", 340.0, |ui| {
+                    item(ui, "Align sequences (Clustal Omega, PRANK)…", None, Action::AlignWindow, actions);
+                    item(ui, "Neighbor-joining tree (DecentTree)…", None, Action::TreeWindow, actions);
+                    ui.separator();
+                    item(ui, "BLAST search for the selected sequence…", None, Action::BlastWindow, actions);
+                    if self.jobs.iter().any(|j| j.blast.is_some()) {
+                        item(ui, "BLAST progress", None, Action::BlastProgress, actions);
                     }
-                    item(ui, "One line per sequence", None, Action::Rewrap(0), actions);
-                });
-                item(ui, "Sequence statistics", None, Action::SeqStats, actions);
-            });
-            ui.menu_button("Alignment", |ui| {
-                item(ui, "Statistics", None, Action::AlnStats, actions);
-                ui.menu_button("Distance matrix", |ui| {
-                    item(ui, "p-distance", None, Action::Distances(Distance::P), actions);
-                    item(ui, "Jukes–Cantor / Poisson corrected", None, Action::Distances(Distance::Corrected), actions);
-                });
-                ui.menu_button("Consensus sequence", |ui| {
-                    item(ui, "Majority rule", None, Action::Consensus(false), actions);
-                    item(ui, "Majority rule with IUPAC ties", None, Action::Consensus(true), actions);
-                });
-                ui.separator();
-                if view == View::Alignment {
+                    if self.blast.has_results() {
+                        item(ui, "BLAST matches", None, Action::BlastResults, actions);
+                    }
+                    ui.separator();
+                    item(ui, "Statistics", None, Action::AlnStats, actions);
+                    menu(ui, "Distance matrix", 0.0, |ui| {
+                        item(ui, "p-distance", None, Action::Distances(Distance::P), actions);
+                        item(ui, "Jukes–Cantor / Poisson corrected", None, Action::Distances(Distance::Corrected), actions);
+                    });
+                    menu(ui, "Consensus sequence", 0.0, |ui| {
+                        item(ui, "Majority rule", None, Action::Consensus(false), actions);
+                        item(ui, "Majority rule with IUPAC ties", None, Action::Consensus(true), actions);
+                    });
+                    ui.separator();
+                    item(ui, "Change sequence names…", None, Action::ChangeNames, actions);
+                    item(ui, "Label columns…", None, Action::LabelColumns, actions);
+                    ui.separator();
                     item(ui, "Delete selected columns", None, Action::DeleteColumns, actions);
                     item(ui, "Delete selected sequences", None, Action::DeleteRows, actions);
+                    item(ui, "Remove incomplete sequences…", None, Action::Prune, actions);
                     ui.separator();
-                }
-                item(ui, &AlnOp::RemoveGapOnlyColumns.label(), None, Action::Aln(AlnOp::RemoveGapOnlyColumns), actions);
-                ui.horizontal(|ui| {
-                    if ui.button(AlnOp::RemoveGappyColumns(self.settings.gappy).label()).clicked() {
+                    item(ui, &AlnOp::RemoveGapOnlyColumns.label(), None, Action::Aln(AlnOp::RemoveGapOnlyColumns), actions);
+                    // A row like the others, with the number at its right end.
+                    let r = ui.button(AlnOp::RemoveGappyColumns(self.settings.gappy).label());
+                    let at = egui::Rect::from_min_max(egui::pos2(r.rect.right() - 52.0, r.rect.top()), r.rect.right_bottom());
+                    ui.put(at, egui::DragValue::new(&mut self.settings.gappy).range(0.0..=1.0).speed(0.01).fixed_decimals(2));
+                    if r.clicked() {
                         actions.push(Action::Aln(AlnOp::RemoveGappyColumns(self.settings.gappy)));
                         ui.close_menu();
                     }
-                    ui.add(egui::DragValue::new(&mut self.settings.gappy).range(0.0..=1.0).speed(0.01).fixed_decimals(2));
-                });
-                ui.menu_button("Codon positions", |ui| {
-                    for p in 1..=3u8 {
-                        item(ui, &AlnOp::KeepCodonPosition(p).label(), None, Action::Aln(AlnOp::KeepCodonPosition(p)), actions);
+                    menu(ui, "Codon positions", 0.0, |ui| {
+                        for p in 1..=3u8 {
+                            item(ui, &AlnOp::KeepCodonPosition(p).label(), None, Action::Aln(AlnOp::KeepCodonPosition(p)), actions);
+                        }
+                        item(ui, &AlnOp::RemoveThirdPositions.label(), None, Action::Aln(AlnOp::RemoveThirdPositions), actions);
+                    });
+                    let at = self.tabs.get(self.active).filter(|t| t.view == View::Alignment).and_then(|t| t.aln.as_ref()).map(|v| {
+                        let (r0, r1, _, _) = v.block();
+                        (v.cursor, (r0, r1))
+                    });
+                    menu(ui, "Sort sequences", 0.0, |ui| sort_menu(ui, at, actions));
+                    for op in [AlnOp::PadWithGaps, AlnOp::RemoveDuplicates, AlnOp::SanitizeNames] {
+                        item(ui, &op.label(), None, Action::Aln(op), actions);
                     }
-                    item(ui, &AlnOp::RemoveThirdPositions.label(), None, Action::Aln(AlnOp::RemoveThirdPositions), actions);
+                    ui.separator();
+                    item(ui, "Convert to another format…", None, Action::Convert, actions);
                 });
-                for op in [AlnOp::PadWithGaps, AlnOp::SortByName, AlnOp::RemoveDuplicates, AlnOp::SanitizeNames] {
-                    item(ui, &op.label(), None, Action::Aln(op), actions);
-                }
-                ui.separator();
-                ui.menu_button("Convert to (new tab)", |ui| {
-                    for f in Format::WRITABLE {
-                        item(ui, f.name(), None, Action::Convert(f), actions);
-                    }
-                });
-            });
-            ui.menu_button("Help", |ui| {
+            }
+            if view != View::Alignment {
+                // Keeps the Help menu apart from the Sequence menu, which is in its place
+                // in the alignment view: egui tells them apart, and sizes them, by order.
+                ui.skip_ahead_auto_ids(2);
+            }
+            menu(ui, "Help", 0.0, |ui| {
                 if ui.button("Keyboard shortcuts").clicked() {
                     self.shortcuts = true;
                     ui.close_menu();
                 }
+                if ui.button("References").clicked() {
+                    self.references = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+                item(ui, "Check for updates…", None, Action::CheckUpdates, actions);
+                check_row(ui, &mut self.settings.auto_update, "Check for updates automatically").on_hover_text("At startup, once a day. Asks GitHub for the latest version number; sends nothing about you or your files.");
+                ui.separator();
                 if ui.button("About Phloem").clicked() {
                     self.about = true;
                     ui.close_menu();
@@ -1172,21 +2096,34 @@ impl PhloemApp {
                 if j.total > 1 {
                     ui.add(egui::ProgressBar::new(f).desired_width(120.0).show_percentage());
                 }
-                ui.label(&j.label);
+                match &j.stop {
+                    Some((stop, since)) => {
+                        let s = since.elapsed().as_secs();
+                        ui.label(format!("{} ({}:{:02})", j.label, s / 60, s % 60));
+                        if j.blast.is_some() && ui.small_button("Progress").clicked() {
+                            actions.push(Action::BlastProgress);
+                        }
+                        if ui.small_button("Stop").clicked() {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    None => {
+                        ui.label(&j.label);
+                    }
+                }
             }
             let Some(t) = self.tabs.get_mut(self.active) else { return };
             if t.loading.is_some() {
                 return;
             }
-            let msg = if t.view == View::Alignment { t.aln.as_mut().and_then(|v| v.message.take()) } else { None };
+            let msg = if t.view == View::Alignment { t.aln.as_mut().and_then(|v| v.message.take()) } else { t.editor.message.take() };
             if let Some(m) = msg {
                 self.status = m;
             }
-            ui.label(egui::RichText::new(&self.status).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut f = t.format;
-                egui::ComboBox::from_id_salt("format").selected_text(f.name()).width(90.0).show_ui(ui, |ui| {
-                    for x in [Format::Fasta, Format::Fastq, Format::Phylip, Format::Nexus, Format::Clustal, Format::GenBank, Format::Plain] {
+                egui::ComboBox::from_id_salt("format").selected_text(f.name()).width(110.0).show_ui(ui, |ui| {
+                    for x in Format::ALL {
                         ui.selectable_value(&mut f, x, x.name());
                     }
                 });
@@ -1194,7 +2131,9 @@ impl PhloemApp {
                     actions.push(Action::SetFormat(f));
                 }
                 let mut v = t.view;
-                ui.selectable_value(&mut v, View::Alignment, "Alignment");
+                if t.format != Format::Newick {
+                    ui.selectable_value(&mut v, View::Alignment, "Alignment");
+                }
                 ui.selectable_value(&mut v, View::Text, "Text");
                 if v != t.view {
                     actions.push(Action::SetView(v));
@@ -1202,10 +2141,18 @@ impl PhloemApp {
                 ui.separator();
                 ui.label(human_size(t.doc.len()));
                 ui.label(if t.doc.uses_crlf() { "CRLF" } else { "LF" });
-                ui.label(t.seq_type.nexus_name());
+                ui.label(t.doc.encoding.label());
+                if !t.format.is_code() && t.format != Format::Newick {
+                    ui.label(t.seq_type.nexus_name());
+                }
+                Self::problem_count(t, ui, actions);
                 ui.separator();
                 if t.view == View::Alignment {
                     if let Some(v) = &t.aln {
+                        ui.add(egui::Label::new(v.status()).truncate());
+                    }
+                } else if t.view == View::Tree {
+                    if let Some(v) = &t.tree {
                         ui.label(v.status());
                     }
                 } else {
@@ -1213,78 +2160,206 @@ impl PhloemApp {
                     let line = t.doc.line_of(c);
                     let col = c - t.doc.line_start(line);
                     let (a, b) = t.editor.selection();
-                    if a != b {
+                    if let Some(b) = t.editor.block {
+                        let ((l0, l1), (c0, c1)) = (b.lines(), b.cols());
+                        ui.label(format!("{} lines × {} columns selected", stats::thousands((l1 - l0 + 1) as u64), c1 - c0));
+                    } else if a != b {
                         ui.label(format!("{} selected", stats::thousands((b - a) as u64)));
                     }
                     ui.label(format!("Ln {}, Col {}", stats::thousands(line as u64 + 1), col + 1));
                     if let Some(info) = t.record_info().filter(|s| !s.is_empty()) {
                         ui.label(info);
                     }
+                    if let Some((short, long)) = editor::spelling_limits(t.format).filter(|_| self.settings.spelling.on) {
+                        ui.label(egui::RichText::new(short).weak()).on_hover_text(long);
+                    }
+                }
+                // The message gets the room that is left, rather than run under the rest.
+                if ui.available_width() > 40.0 {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&self.status).weak()).truncate());
+                    });
                 }
             });
         });
     }
 
-    fn dialogs(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        if self.find.open {
-            let mut open = true;
-            egui::Window::new("Find / replace").open(&mut open).resizable(false).default_pos([ctx.screen_rect().right() - 420.0, 70.0]).show(ctx, |ui| {
-                egui::Grid::new("find").num_columns(2).show(ui, |ui| {
-                    ui.label("Find");
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.find.query).desired_width(260.0).font(egui::TextStyle::Monospace));
-                    if std::mem::take(&mut self.find.focus) {
-                        r.request_focus();
-                    }
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        actions.push(Action::FindNext(!ui.input(|i| i.modifiers.shift)));
-                        r.request_focus();
-                    }
-                    ui.end_row();
-                    ui.label("Replace");
-                    ui.add(egui::TextEdit::singleline(&mut self.find.replace).desired_width(260.0).font(egui::TextStyle::Monospace));
-                    ui.end_row();
-                });
-                ui.horizontal(|ui| {
-                    ui.add_enabled(!self.find.iupac, egui::Checkbox::new(&mut self.find.case, "Match case"));
-                    ui.add_enabled(!self.find.iupac, egui::Checkbox::new(&mut self.find.regex, "Regular expression"));
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.find.iupac, "IUPAC motif").on_hover_text("Treat the query as nucleotides with IUPAC codes (R, Y, N…), matching across line breaks");
-                    ui.add_enabled(self.find.iupac, egui::Checkbox::new(&mut self.find.both_strands, "Both strands"));
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Find next").clicked() {
-                        actions.push(Action::FindNext(true));
-                    }
-                    if ui.button("Previous").clicked() {
-                        actions.push(Action::FindNext(false));
-                    }
-                    if ui.button("Count").clicked() {
-                        match self.find.regex() {
-                            Ok(re) => {
-                                if let Some(t) = self.tabs.get(self.active) {
-                                    self.find.msg = format!("{} matches", stats::thousands(t.doc.count_matches(&re) as u64));
-                                }
-                            }
-                            Err(e) => self.find.msg = e,
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Replace").clicked() {
-                        actions.push(Action::Replace);
-                    }
-                    if ui.button("Replace all").clicked() {
-                        actions.push(Action::ReplaceAll);
-                    }
-                });
-                if !self.find.msg.is_empty() {
-                    ui.label(egui::RichText::new(&self.find.msg).weak());
+    fn settings_window(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).default_width(440.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                for (p, name) in [(Page::Look, "Appearance"), (Page::Editing, "Editing"), (Page::Spelling, "Spelling"), (Page::Files, "Files and programs")] {
+                    ui.selectable_value(&mut self.settings_page, p, name);
                 }
             });
-            self.find.open = open;
-        }
+            ui.separator();
+            ui.set_min_height(280.0);
+            match self.settings_page {
+                Page::Look => {
+                    self.look_settings(ui);
+                    let s = &mut self.settings;
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut s.line_numbers, "Line numbers");
+                    ui.checkbox(&mut s.current_line, "Highlight the current line");
+                    ui.checkbox(&mut s.syntax, "Color syntax");
+                    ui.checkbox(&mut s.color_residues, "Color residues");
+                    ui.checkbox(&mut s.brackets, "Color bracket pairs").on_hover_text("Brackets inside each other get different colors, and the pair at the cursor is marked");
+                }
+                Page::Editing => {
+                    let s = &mut self.settings;
+                    ui.add(egui::Slider::new(&mut s.tab_width, 1..=16).text("Tab width"));
+                    ui.checkbox(&mut s.soft_tabs, "Tab key inserts spaces");
+                    ui.checkbox(&mut s.auto_indent, "Indent new lines like the line above");
+                    ui.checkbox(&mut s.column_mode, "Column selection without holding Alt");
+                    ui.checkbox(&mut s.check_files, "Linting: look for mistakes in sequence, NEXUS and tree files");
+                }
+                Page::Spelling => self.spelling_settings(ui, actions),
+                Page::Files => {
+                    let s = &mut self.settings;
+                    let pick = |ui: &mut egui::Ui, id: &str, value: &mut String, unicode: bool| {
+                        egui::ComboBox::from_id_salt(id).selected_text(value.clone()).width(230.0).show_ui(ui, |ui| {
+                            for e in encoding::GROUPS.iter().skip(!unicode as usize).flat_map(|g| g.1) {
+                                ui.selectable_value(value, e.label(), e.label());
+                            }
+                        });
+                    };
+                    egui::Grid::new("settings encodings").num_columns(2).show(ui, |ui| {
+                        ui.label("Encoding of new files");
+                        pick(ui, "new encoding", &mut s.new_encoding, true);
+                        ui.end_row();
+                        ui.label("Read files that are not Unicode as");
+                        pick(ui, "fallback encoding", &mut s.fallback_encoding, false);
+                        ui.end_row();
+                    });
+                    ui.checkbox(&mut s.reopen_files, "Reopen the last files at startup");
+                    ui.checkbox(&mut s.auto_update, "Check for updates automatically");
+                    if ui.add_enabled(!s.recent.is_empty(), egui::Button::new("Clear recent files")).clicked() {
+                        s.recent.clear();
+                    }
+                    ui.separator();
+                    ui.strong("Programs for alignments and trees");
+                    for t in Tool::ALL {
+                        ui.push_id(t.name(), |ui| self.programs.location(ui, &mut s.programs, t, true));
+                    }
+                }
+            }
+            ui.separator();
+            if ui.button("Restore defaults").on_hover_text("On every page. Keeps your recent files, dictionaries and program locations.").clicked() {
+                let s = &mut self.settings;
+                let files = std::mem::take(&mut s.spelling.files);
+                *s = Settings {
+                    recent: std::mem::take(&mut s.recent),
+                    session: std::mem::take(&mut s.session),
+                    programs: std::mem::take(&mut s.programs),
+                    spelling: spell::Options { files, ..Default::default() },
+                    update_asked: s.update_asked,
+                    skip_version: std::mem::take(&mut s.skip_version),
+                    ..Default::default()
+                };
+            }
+        });
+        self.show_settings = open;
+    }
 
+    /// Find / replace, along the bottom of the window.
+    fn find_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let mut close = false;
+        let mut in_field = false;
+        let label = |ui: &mut egui::Ui, s: &str| {
+            let h = ui.spacing().interact_size.y;
+            ui.allocate_ui_with_layout(egui::vec2(52.0, h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_width(52.0);
+                ui.label(s);
+            });
+        };
+        // What the buttons and boxes beside the fields leave.
+        let width = (ui.available_width() - 640.0).clamp(120.0, 560.0);
+        fn field(text: &mut String, width: f32) -> egui::TextEdit<'_> {
+            egui::TextEdit::singleline(text).desired_width(width).font(egui::TextStyle::Monospace).margin(egui::vec2(6.0, 4.0))
+        }
+        let button = |ui: &mut egui::Ui, s: &str| ui.add(egui::Button::new(s).min_size(egui::vec2(82.0, 24.0))).clicked();
+        ui.spacing_mut().interact_size.y = 24.0;
+        // The fields are hard to see on a light window without an outline.
+        let line = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.visuals_mut().widgets.inactive.bg_stroke = line;
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "Find");
+            let r = ui.add(field(&mut self.find.query, width));
+            if std::mem::take(&mut self.find.focus) {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                actions.push(Action::FindNext(!ui.input(|i| i.modifiers.shift)));
+                r.request_focus();
+            }
+            in_field |= r.has_focus() || r.lost_focus();
+            if button(ui, "Find next") {
+                actions.push(Action::FindNext(true));
+            }
+            if button(ui, "Previous") {
+                actions.push(Action::FindNext(false));
+            }
+            if button(ui, "Count") {
+                match self.find.regex() {
+                    Ok(re) => {
+                        if let Some(t) = self.tabs.get(self.active) {
+                            self.find.msg = format!("{} matches", stats::thousands(t.doc.count_matches(&re) as u64));
+                        }
+                    }
+                    Err(e) => self.find.msg = e,
+                }
+            }
+            ui.add_space(6.0);
+            ui.add_enabled(!self.find.iupac, egui::Checkbox::new(&mut self.find.case, "Match case"));
+            ui.add_enabled(!self.find.iupac, egui::Checkbox::new(&mut self.find.regex, "Regular expression"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.add(egui::Button::new("×").frame(false)).on_hover_text("Close (Esc)").clicked();
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "Replace");
+            let r = ui.add(field(&mut self.find.replace, width));
+            in_field |= r.has_focus() || r.lost_focus();
+            if button(ui, "Replace") {
+                actions.push(Action::Replace);
+            }
+            if button(ui, "Replace all") {
+                actions.push(Action::ReplaceAll);
+            }
+            // Under "Count", so that the boxes line up with those above.
+            ui.add_space(82.0 + ui.spacing().item_spacing.x + 6.0);
+            ui.checkbox(&mut self.find.iupac, "IUPAC motif").on_hover_text("Treat the query as nucleotides with IUPAC codes (R, Y, N…), matching across line breaks");
+            ui.add_enabled(self.find.iupac, egui::Checkbox::new(&mut self.find.both_strands, "Both strands"));
+            if !self.find.msg.is_empty() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(&self.find.msg).weak());
+            }
+        });
+        ui.add_space(4.0);
+        // Esc closes it, but first ends a column selection in the text.
+        let block = self.tabs.get(self.active).map_or(false, |t| t.view == View::Text && t.editor.block.is_some());
+        if close || (ui.input(|i| i.key_pressed(Key::Escape)) && (in_field || !block)) {
+            self.find.open = false;
+            if let Some(t) = self.tabs.get_mut(self.active) {
+                t.focus = true;
+            }
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        self.program_windows(ctx);
+        self.blast_windows(ctx);
+        self.print_window(ctx);
+        self.update_window(ctx);
+        self.section_window(ctx);
+        if let Some(text) = self.nexus.show(ctx, &self.tabs, self.settings.fallback()) {
+            self.new_tab("Untitled.nex".into(), text.into_bytes(), Some(Format::Nexus));
+            self.status = "NEXUS file created. Use File › New NEXUS file… again to change its settings.".into();
+        }
         if let Some(mut text) = self.goto.take() {
             let mut keep = true;
             egui::Window::new("Go to line").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 80.0]).show(ctx, |ui| {
@@ -1314,6 +2389,65 @@ impl PhloemApp {
             }
         }
 
+        if let Some(mut p) = self.prune.take() {
+            let mut open = true;
+            let mut go = None;
+            let tab = self.tabs.get_mut(self.active).filter(|t| t.id == p.tab && t.view == View::Alignment);
+            if let Some((v, doc)) = tab.and_then(|t| t.aln.as_mut().map(|v| (v, &t.doc))) {
+                let key = (doc.version, v.edits, p.whole);
+                if p.cache.as_ref().map_or(true, |c| c.0 != key) {
+                    let full = if p.whole && v.block.is_some() { full_matrix(&doc.to_vec(), v) } else { None };
+                    let a = full.as_ref().unwrap_or(&v.aln);
+                    p.cache = Some((key, ops::absent(a), a.ncol()));
+                }
+                egui::Window::new("Remove incomplete sequences").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Count");
+                        ui.radio_value(&mut p.count, Count::Both, "Missing + gaps");
+                        ui.radio_value(&mut p.count, Count::Missing, "Missing only");
+                        ui.radio_value(&mut p.count, Count::Gaps, "Gaps only");
+                    });
+                    if v.block.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label("Measure");
+                            ui.radio_value(&mut p.whole, true, "All blocks");
+                            ui.radio_value(&mut p.whole, false, "This block only");
+                        });
+                        ui.label(egui::RichText::new("Either way, sequences are removed from every block.").weak().small());
+                    }
+                    ui.add(egui::Slider::new(&mut p.percent, 0.1..=100.0).fixed_decimals(1).suffix("%").text("or more"));
+                    let pct = p.percentages();
+                    let mut out: Vec<usize> = (0..pct.len()).filter(|&r| pct[r] >= p.percent - 1e-9).collect();
+                    ui.separator();
+                    ui.label(format!("Removes {} of {} sequences", out.len(), pct.len()));
+                    let keep: Vec<usize> = (0..pct.len()).filter(|r| !out.contains(r)).collect();
+                    out.sort_by(|&x, &y| pct[y].total_cmp(&pct[x]));
+                    egui::ScrollArea::vertical().max_height(220.0).min_scrolled_height(220.0).auto_shrink([false, true]).show_rows(ui, 16.0, out.len(), |ui, rows| {
+                        for &r in &out[rows] {
+                            ui.label(format!("{:5.1}%  {}", pct[r], v.aln.names.get(r).map_or("", |n| n.as_str())));
+                        }
+                    });
+                    let ok = !out.is_empty() && !keep.is_empty();
+                    if ui.add_enabled(ok, egui::Button::new(format!("Remove {} sequences", out.len()))).clicked() {
+                        go = Some((keep, out.len()));
+                    }
+                });
+                if let Some((keep, n)) = go {
+                    // The "measure" choice may have changed this frame, but the counts and
+                    // the list shown are the ones used.
+                    v.edit_all(|a| a.select_rows(&keep));
+                    self.status = format!("Removed {} incomplete sequences ({} left)", n, keep.len());
+                    open = false;
+                }
+                if open {
+                    self.prune = Some(p);
+                }
+            }
+        }
+
+        if self.tabs.get(self.active).map_or(true, |t| t.view != View::Alignment) {
+            self.translate = false;
+        }
         if self.translate {
             let mut open = true;
             let mut go = false;
@@ -1339,15 +2473,122 @@ impl PhloemApp {
             self.translate = open;
         }
 
+        if self.references {
+            references::show(ctx, &mut self.references);
+        }
         if self.about {
+            let dark = ctx.style().visuals.dark_mode;
+            if self.logo.as_ref().map_or(true, |l| l.0 != dark) {
+                self.logo = Some((dark, load_logo(ctx, dark)));
+            }
+            let logo = self.logo.as_ref().map(|l| egui::load::SizedTexture::from_handle(&l.1));
             egui::Window::new("About Phloem").open(&mut self.about).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.heading(format!("Phloem {}", env!("CARGO_PKG_VERSION")));
-                ui.label("A fast plain-text editor for biological sequence files.");
+                if let Some(l) = logo {
+                    ui.add(egui::Image::new(l).fit_to_exact_size(l.size * (340.0 / l.size.x)));
+                    ui.add_space(6.0);
+                }
+                ui.heading(format!("Phloem v{}", env!("CARGO_PKG_VERSION")));
+                ui.label("A fast plain-text editor with added support for Nexus & sequence formats.");
                 ui.label("FASTA · FASTQ · PHYLIP · NEXUS · Clustal · GenBank");
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Large files are memory-mapped and indexed in parallel; only the visible part of the text is ever laid out.").weak());
+                ui.add_space(6.0);
+                ui.label("Written by Chris Organ with Claude Code (Anthropic).");
+                ui.label(egui::RichText::new("© 2026 Chris Organ. MIT license; the programs and dictionaries that come with Phloem have their own.").weak().small());
             });
         }
+
+        if let Some(mut c) = self.convert.take() {
+            let mut open = true;
+            let tab = self.tabs.get(self.active).filter(|t| t.id == c.tab && t.loading.is_none());
+            if let Some(t) = tab {
+                egui::Window::new("Convert to another format").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                    ui.label(format!("From {}: {}", t.format.name(), t.name));
+                    ui.horizontal(|ui| {
+                        ui.label("To");
+                        for f in convert::FORMATS {
+                            ui.radio_value(&mut c.to, f, f.name());
+                        }
+                    });
+                    if c.blocks > 1 {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} blocks", c.blocks));
+                            ui.radio_value(&mut c.scope, Scope::Joined, "Joined in one file");
+                            ui.radio_value(&mut c.scope, Scope::Each, "Each in its own file");
+                            if let Some(b) = t.aln.as_ref().filter(|_| t.view == View::Alignment).and_then(|v| v.block.as_ref()) {
+                                ui.radio_value(&mut c.scope, Scope::Shown, format!("Only block {}", b.index + 1)).on_hover_text(&b.label);
+                            } else if c.scope == Scope::Shown {
+                                c.scope = Scope::Joined;
+                            }
+                        });
+                        if c.scope == Scope::Each {
+                            ui.checkbox(&mut c.drop_empty, "Leave out sequences with no data in a block");
+                        }
+                    }
+                    ui.separator();
+                    let o = &mut c.options;
+                    ui.horizontal(|ui| {
+                        ui.label("Names");
+                        ui.radio_value(&mut o.names, Names::Full, "Full");
+                        ui.radio_value(&mut o.names, Names::Underscores, "Spaces to underscores");
+                        ui.radio_value(&mut o.names, Names::FirstWord, "First word only");
+                    });
+                    match c.to {
+                        Format::Fasta => {
+                            ui.horizontal(|ui| {
+                                ui.label("Line width");
+                                for (w, label) in [(60, "60"), (80, "80"), (0, "One line per sequence")] {
+                                    ui.radio_value(&mut o.width, w, label);
+                                }
+                                if ![0, 60, 80].contains(&o.width) {
+                                    let w = o.width;
+                                    ui.radio_value(&mut o.width, w, format!("{} (as now)", w));
+                                }
+                            });
+                            ui.checkbox(&mut o.remove_gaps, "Remove gaps");
+                        }
+                        Format::Phylip => {
+                            ui.checkbox(&mut o.strict, "Strict: names of exactly 10 characters");
+                            ui.checkbox(&mut o.interleaved, "Interleaved");
+                        }
+                        Format::Fastq => {
+                            ui.add(egui::Slider::new(&mut o.quality, 0..=60).text("Phred quality for every base"));
+                            ui.label(egui::RichText::new("FASTQ needs quality scores. These are placeholders, not measurements.").weak().small());
+                        }
+                        _ => {}
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let each = c.scope == Scope::Each;
+                        if ui.button(if each { "Choose a folder…" } else { "Convert" }).clicked() {
+                            actions.push(Action::RunConvert);
+                        }
+                        let hint = if each { "Saves one file per block; existing files are kept." } else { "Opens in a new tab; this file is not changed." };
+                        ui.label(egui::RichText::new(hint).weak().small());
+                    });
+                });
+                if open {
+                    self.convert = Some(c);
+                }
+            }
+        }
+
+        if let Some((name, notes)) = &self.notes {
+            let mut open = true;
+            let mut close = false;
+            egui::Window::new("Notes").open(&mut open).collapsible(false).default_width(420.0).show(ctx, |ui| {
+                ui.strong(name);
+                for n in notes {
+                    ui.label(format!("• {}", n));
+                }
+                close = ui.button("OK").clicked();
+            });
+            if !open || close {
+                self.notes = None;
+            }
+        }
+
+        self.settings_window(ctx, actions);
 
         if self.shortcuts {
             egui::Window::new("Keyboard shortcuts").open(&mut self.shortcuts).collapsible(false).show(ctx, |ui| {
@@ -1357,9 +2598,19 @@ impl PhloemApp {
                         ("Ctrl/Cmd + Z / Y", "Undo / redo"),
                         ("Ctrl/Cmd + F, F3, Shift+F3", "Find / replace, next, previous"),
                         ("Ctrl/Cmd + G", "Go to line (line:column)"),
-                        ("Ctrl/Cmd + Shift + R", "Reverse complement"),
+                        ("Ctrl/Cmd + ,", "Settings"),
+                        ("Ctrl/Cmd + P", "Print"),
+                        ("F8, Shift+F8", "Linting: next or previous mistake"),
+                        ("Ctrl/Cmd + Shift + M", "Linting: show or hide the list"),
+                        ("Text: F7", "Next misspelled word"),
+                        ("Text: Alt + drag", "Select a column block"),
+                        ("Text: Alt + Shift + arrows", "Extend a column block (Esc to leave it)"),
+                        ("Text: Ctrl/Cmd + U / Shift + U", "Lowercase / uppercase"),
+                        ("Text: Ctrl/Cmd + D, Shift + K, J", "Duplicate, delete, join lines"),
+                        ("Text: Alt + ↑ / ↓", "Move lines"),
                         ("Ctrl/Cmd + Shift + A / T", "Alignment view / text view"),
                         ("Ctrl/Cmd + + / − / 0", "Zoom"),
+                        ("Alignment: Ctrl/Cmd + Shift + R", "Reverse complement"),
                         ("Alignment: letters", "Overwrite the cell at the cursor"),
                         ("Alignment: Space", "Insert a gap before the selection"),
                         ("Alignment: Backspace", "Remove a gap before the selection"),
@@ -1379,6 +2630,7 @@ impl PhloemApp {
         if let Some(c) = &self.confirm {
             let (title, body) = match c {
                 Confirm::Close(i) => ("Unsaved changes", format!("Save changes to {}?", self.tabs.get(*i).map(|t| t.name.as_str()).unwrap_or(""))),
+                Confirm::Reopen(..) => ("Unsaved changes", "Reopening reads the file from disk and discards your unsaved changes.".to_string()),
                 Confirm::Quit => ("Unsaved changes", "Some files have unsaved changes. Quit anyway?".to_string()),
             };
             let mut choice: Option<u8> = None;
@@ -1390,6 +2642,14 @@ impl PhloemApp {
                             choice = Some(0);
                         }
                         if ui.button("Don't save").clicked() {
+                            choice = Some(1);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            choice = Some(2);
+                        }
+                    }
+                    Confirm::Reopen(..) => {
+                        if ui.button("Discard and reopen").clicked() {
                             choice = Some(1);
                         }
                         if ui.button("Cancel").clicked() {
@@ -1419,6 +2679,11 @@ impl PhloemApp {
                         1 => self.close(i),
                         _ => {}
                     },
+                    Confirm::Reopen(id, e) => {
+                        if ch == 1 {
+                            self.reopen(id, e);
+                        }
+                    }
                     Confirm::Quit => {
                         if ch == 1 {
                             self.allow_quit = true;
@@ -1444,10 +2709,56 @@ pub fn human_size(n: usize) -> String {
     }
 }
 
+/// Height of every row of a menu.
+const MENU_ROW: f32 = 24.0;
+
+/// The look of all menus: buttons, check marks, notes and submenus take rows of one
+/// height. Each menu and submenu starts with this.
+fn menu_style(ui: &mut egui::Ui, width: f32) {
+    let s = ui.spacing_mut();
+    s.button_padding = egui::vec2(10.0, 2.0);
+    s.interact_size.y = MENU_ROW;
+    s.item_spacing.y = 1.0;
+    ui.set_min_width(width);
+}
+
+fn menu<R>(ui: &mut egui::Ui, title: &str, width: f32, rows: impl FnOnce(&mut egui::Ui) -> R) {
+    ui.menu_button(title, |ui| {
+        menu_style(ui, width);
+        rows(ui)
+    });
+}
+
+/// A remark in a menu.
+fn note(ui: &mut egui::Ui, text: impl Into<String>) {
+    menu_row(ui, |ui| ui.label(egui::RichText::new(text).weak().small()));
+}
+
+fn check_row(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    menu_row(ui, |ui| ui.checkbox(value, label))
+}
+
+fn radio_row(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
+    menu_row(ui, |ui| ui.radio(on, label))
+}
+
+/// A row that starts where the text of menu buttons does.
+fn menu_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> egui::Response) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.add_space(ui.spacing().button_padding.x);
+        let r = add(ui);
+        ui.add_space(ui.spacing().button_padding.x);
+        r
+    })
+    .inner
+}
+
 impl eframe::App for PhloemApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(if self.settings.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         self.poll(ctx);
+        self.extras_tick(ctx);
+        self.check_tick(ctx);
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for p in dropped {
@@ -1462,10 +2773,28 @@ impl eframe::App for PhloemApp {
             self.tab_bar(ui, &mut actions);
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui, &mut actions));
+        if self.extras.problems_open {
+            egui::TopBottomPanel::bottom("problems").resizable(true).default_height(170.0).height_range(80.0..=500.0).show(ctx, |ui| self.problems_panel(ui, &mut actions));
+        }
+        if self.find.open {
+            egui::TopBottomPanel::bottom("find").show(ctx, |ui| self.find_panel(ui, &mut actions));
+        }
 
-        let font = self.settings.font_size;
-        let (color, numbers) = (self.settings.color_residues, self.settings.line_numbers);
-        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+        let s = &self.settings;
+        let (font, color, syntax, brackets) = (s.font_size, s.color_residues, s.syntax, s.brackets);
+        let opt = editor::Options {
+            font_size: font,
+            line_numbers: s.line_numbers,
+            current_line: s.current_line,
+            auto_indent: s.auto_indent,
+            soft_tabs: s.soft_tabs,
+            column_mode: s.column_mode,
+        };
+        let speller = self.extras.speller.as_ref().filter(|_| s.spelling.on);
+        editor::TAB.store(s.tab_width.clamp(1, 16), Ordering::Relaxed);
+        // The text and alignment views paint all of it themselves; the tree view does not.
+        let background = egui::Frame::none().fill(style::palette(self.settings.dark).bg);
+        egui::CentralPanel::default().frame(background).show(ctx, |ui| {
             let Some(t) = self.tabs.get_mut(self.active) else { return };
             if let Some(l) = &t.loading {
                 ui.centered_and_justified(|ui| {
@@ -1487,7 +2816,10 @@ impl eframe::App for PhloemApp {
             match t.view {
                 View::Text => {
                     t.refresh_highlight(color);
-                    editor::show(ui, id, &mut t.doc, &mut t.editor, &t.hl, font, numbers);
+                    t.hl.syntax = syntax;
+                    t.hl.brackets = brackets;
+                    let problems = t.checked.of(t.doc.version, t.format);
+                    editor::show(ui, id, &mut t.doc, &mut t.editor, &t.hl, opt, speller, problems, &mut actions);
                 }
                 View::Alignment => {
                     if t.aln.as_ref().map_or(true, |v| v.source_version != t.doc.version && !v.dirty) {
@@ -1498,7 +2830,17 @@ impl eframe::App for PhloemApp {
                         }
                     }
                     if let Some(v) = t.aln.as_mut() {
-                        aln_view::show(ui, id.with("aln"), v, font, color);
+                        aln_view::show(ui, id.with("aln"), v, font, color, &mut actions);
+                    }
+                }
+                View::Tree => {
+                    if let Err(e) = t.ensure_tree() {
+                        self.status = e;
+                        t.view = View::Text;
+                        return;
+                    }
+                    if let Some(v) = t.tree.as_mut() {
+                        tree_view::show(ui, v, &t.name, &mut actions);
                     }
                 }
             }
@@ -1515,7 +2857,225 @@ impl eframe::App for PhloemApp {
         }
     }
 
+    /// Stops programs that are still running.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        for j in &self.jobs {
+            if let Some((stop, _)) = &j.stop {
+                stop.store(true, Ordering::Relaxed);
+                let _ = j.rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.settings.session = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NEX: &str = "#NEXUS\nBEGIN DATA;\nDIMENSIONS NTAX=2 NCHAR=7;\nFORMAT DATATYPE=MIXED(STANDARD:1-3,DNA:4-7) GAP=- MISSING=? INTERLEAVE=YES;\nMATRIX\n\n\t[morphology]\n\tA_b  0(1 2)1\n\tC    ?{01}0\n\n\t[COX1]\n\tA_b  ACAT\n\tC    AC-T\n;\nEND;\n";
+
+    fn text(t: &Tab) -> String {
+        String::from_utf8(t.doc.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn line_operations_in_the_editor() {
+        let tab = |s: &str| Tab::new(1, "x.txt".into(), None, Document::from_bytes(s.as_bytes().to_vec()));
+        let run = |t: &mut Tab, op| t.line_op(op).ok().unwrap();
+        use lines::SortKey::Text;
+        // No selection: the whole file. A selection that ends at the start of a line
+        // leaves that line out.
+        let mut t = tab("c\nb\na\n");
+        run(&mut t, LineOp::Sort(Text, false));
+        assert_eq!(text(&t), "a\nb\nc\n");
+        t.editor.select(0, 4);
+        run(&mut t, LineOp::Sort(Text, true));
+        assert_eq!(text(&t), "b\na\nc\n");
+        assert_eq!(t.editor.selection(), (0, 4));
+
+        // Moving keeps the cursor on the same text, and stops at both ends.
+        let mut t = tab("a\nbb\nccc");
+        t.editor.set_cursor(3);
+        run(&mut t, LineOp::MoveDown);
+        assert_eq!((text(&t).as_str(), t.editor.cursor), ("a\nccc\nbb", 7));
+        run(&mut t, LineOp::MoveDown);
+        run(&mut t, LineOp::MoveUp);
+        run(&mut t, LineOp::MoveUp);
+        assert_eq!((text(&t).as_str(), t.editor.cursor), ("bb\na\nccc", 1));
+        run(&mut t, LineOp::MoveUp);
+        run(&mut t, LineOp::Duplicate);
+        assert_eq!((text(&t).as_str(), t.editor.cursor), ("bb\nbb\na\nccc", 4));
+        run(&mut t, LineOp::Delete);
+        run(&mut t, LineOp::Join);
+        assert_eq!(text(&t), "bb\na ccc");
+        run(&mut t, LineOp::Delete);
+        assert_eq!(text(&t), "bb");
+        run(&mut t, LineOp::Delete);
+        assert_eq!(text(&t), "");
+        run(&mut t, LineOp::Delete);
+        run(&mut t, LineOp::Sort(Text, false));
+
+        // A final line break is not a line to move past.
+        let mut t = tab("a\nb\n");
+        t.editor.set_cursor(2);
+        run(&mut t, LineOp::MoveDown);
+        assert_eq!(text(&t), "a\nb\n");
+
+        // A column selection sorts whole lines by its columns; case changes only it.
+        let mut t = tab("x 3\ny 1\nz 2\n");
+        t.editor.set_block(&t.doc, editor::Block { anchor: (0, 2), head: (2, 3) });
+        run(&mut t, LineOp::Sort(Text, false));
+        assert_eq!(text(&t), "y 1\nz 2\nx 3\n");
+        t.editor.set_block(&t.doc, editor::Block { anchor: (0, 0), head: (1, 1) });
+        t.case_op(CaseOp::Upper).ok().unwrap();
+        assert_eq!(text(&t), "Y 1\nZ 2\nx 3\n");
+        // Large texts are left to a background thread.
+        let mut t = tab(&"ab\n".repeat(SYNC_LIMIT / 2));
+        assert!(t.line_op(LineOp::Reverse).is_err());
+    }
+
+    #[test]
+    fn conversion_reads_the_whole_matrix_or_one_block() {
+        let mut t = Tab::new(1, "x.nex".into(), None, Document::from_bytes(NEX.as_bytes().to_vec()));
+        assert_eq!(t.suggested_name(), "x.nex");
+        assert!(matches!(t.convert_source(true), Some(Source::Text(_))));
+        t.editor.set_cursor(NEX.find("AC-T").unwrap());
+        t.ensure_aln().unwrap();
+        t.view = View::Alignment;
+        // An edit that is not yet in the text is converted too.
+        t.aln.as_mut().unwrap().edit_all(|a| a.seqs[1] = b"GGGG".to_vec());
+        let seqs = |t: &Tab, whole| match t.convert_source(whole) {
+            Some(Source::Alignment(a)) => a.seqs,
+            _ => panic!(),
+        };
+        assert_eq!(seqs(&t, false)[1], b"GGGG");
+        let whole = seqs(&t, true);
+        assert!(whole[1].len() == 7 && whole[1].ends_with(b"GGGG"));
+        t.format = Format::Phylip;
+        assert_eq!(t.suggested_name(), "x.nex.phy");
+    }
+
+    #[test]
+    fn taxa_removed_in_one_block_leave_the_others_right() {
+        let mut t = Tab::new(1, "x.nex".into(), None, Document::from_bytes(NEX.as_bytes().to_vec()));
+        t.editor.set_cursor(NEX.find("AC-T").unwrap());
+        t.ensure_aln().unwrap();
+        let v = t.aln.as_mut().unwrap();
+        let full = full_matrix(NEX.as_bytes(), v).unwrap();
+        // 'C' lacks one of 7 cells as '?' and one as a gap over the whole matrix.
+        assert_eq!(ops::absent(&full)[1], Absent { missing: 1, gaps: 1 });
+        assert_eq!(ops::absent(&v.aln)[1], Absent { missing: 0, gaps: 1 });
+        v.edit_all(|a| a.select_rows(&[1]));
+        v.aln.names[0] = "renamed".into();
+        t.sync_to_text();
+        let s = text(&t);
+        assert!(s.contains("NTAX=1") && s.contains("?{01}0") && !s.contains("A_b") && !s.contains("0(1 2)1"), "{}", s);
+        // The deleted taxon's other blocks are gone, so the view cannot undo past it.
+        let v = t.aln.as_mut().unwrap();
+        v.undo();
+        assert_eq!(v.aln.names, vec!["renamed"]);
+        t.doc.undo();
+        assert_eq!(text(&t), NEX);
+        t.ensure_aln().unwrap();
+        assert_eq!(t.aln.as_ref().unwrap().aln.len(), 2);
+    }
+
+    #[test]
+    fn the_morphology_template_is_ready_to_fill_in() {
+        let (name, bytes) = EXAMPLES[EXAMPLES.len() - 1];
+        assert_eq!(name, "morphology_template.nex");
+        assert_eq!(crate::lint::check(bytes, Format::Nexus).summary(), "No mistakes");
+        let a = formats::parse(bytes, Format::Nexus).ok().unwrap();
+        assert_eq!((a.len(), a.ncol(), a.labels.len()), (8, 20, 20));
+        assert!(a.seq_type() == SeqType::Standard && a.seqs.iter().flatten().all(|&b| b == b'?'));
+        assert!(a.labels.iter().all(|l| l.states == ["absent", "present"]));
+    }
+
+    #[test]
+    fn names_and_labels_go_into_the_whole_file() {
+        let nex = "#NEXUS\nBEGIN TAXA;\n\tDIMENSIONS NTAX=3;\n\tTAXLABELS Pan Homo Pongo;\nEND;\nBEGIN CHARACTERS;\n\tDIMENSIONS NCHAR=3;\n\tFORMAT DATATYPE=STANDARD; [kept]\n\tCHARLABELS size tail eyes;\n\tMATRIX\n\tPan    011\n\tHomo   101\n\tPongo  110\n;\nEND;\nBEGIN TREES;\n\tTREE t = ((Pan:1,Homo:1):1,Pongo:2);\nEND;\n";
+        let mut t = Tab::new(1, "x.nex".into(), None, Document::from_bytes(nex.as_bytes().to_vec()));
+        t.ensure_aln().unwrap();
+        let v = t.aln.as_mut().unwrap();
+        assert_eq!(v.aln.labels[2].name, "eyes");
+        // Only the order changes: labels stay as they are written.
+        v.move_to(&[2], 0);
+        v.pick(&[0, 2]);
+        v.name_case(CaseOp::Upper);
+        t.sync_to_text();
+        let s = text(&t);
+        assert!(s.contains("TAXLABELS Pan HOMO PONGO;") && s.contains("((Pan:1,HOMO:1):1,PONGO:2)") && s.contains("CHARLABELS size tail eyes;"), "{}", s);
+        assert!(s.find("PONGO  110") < s.find("Pan    011"), "{}", s);
+        t.doc.undo();
+        assert_eq!(text(&t), nex);
+        t.doc.redo();
+        // Undone in the view after it was written: the old names come back everywhere.
+        let v = t.aln.as_mut().unwrap();
+        v.source_version = t.doc.version;
+        v.undo();
+        v.undo();
+        t.sync_to_text();
+        assert_eq!(text(&t), nex);
+
+        // Labels change, and go with a deleted column.
+        let v = t.aln.as_mut().unwrap();
+        v.edit_all(|a| a.labels[0] = labels::Label { name: "body (kg)".into(), states: vec!["small".into(), "large".into()] });
+        (v.anchor, v.cursor) = ((0, 1), (2, 1));
+        v.delete_selected_columns();
+        t.sync_to_text();
+        let s = text(&t);
+        assert!(s.contains("[kept]\n\tCHARSTATELABELS\n\t\t1 'body (kg)' / small large,\n\t\t2 eyes\n\t;\n\tMATRIX") && !s.contains("CHARLABELS size") && s.contains("NCHAR=2"), "{}", s);
+        assert_eq!(crate::lint::check(s.as_bytes(), Format::Nexus).summary(), "No mistakes");
+        t.doc.undo();
+        assert_eq!(text(&t), nex);
+
+        // In a view of one interleaved block.
+        let mut t = Tab::new(1, "x.nex".into(), None, Document::from_bytes(NEX.as_bytes().to_vec()));
+        t.editor.set_cursor(NEX.find("AC-T").unwrap());
+        t.ensure_aln().unwrap();
+        let v = t.aln.as_mut().unwrap();
+        v.edit_all(|a| a.labels = vec![labels::Label::default(), labels::Label { name: "site".into(), states: vec![] }]);
+        v.rename(vec![(0, "B".into())]);
+        t.sync_to_text();
+        let s = text(&t);
+        assert!(s.contains("\n\t\t5 site\n") && s.matches("\tB  ").count() == 2 && !s.contains("A_b"), "{}", s);
+    }
+
+    #[test]
+    fn edits_carry_between_views() {
+        let mut t = Tab::new(1, "x.nex".into(), None, Document::from_bytes(NEX.as_bytes().to_vec()));
+        assert_eq!(t.format, Format::Nexus);
+        // The text cursor in the second block picks that block.
+        t.editor.set_cursor(NEX.find("AC-T").unwrap());
+        t.ensure_aln().unwrap();
+        let v = t.aln.as_mut().unwrap();
+        assert_eq!(v.block.as_ref().unwrap().index, 1);
+        assert_eq!(v.aln.seqs, vec![b"ACAT".to_vec(), b"AC-T".to_vec()]);
+        // Alignment → text.
+        v.edit_rows(&[1], |_| b"GGGG".to_vec());
+        t.sync_to_text();
+        let s = text(&t);
+        assert!(s.contains("GGGG") && s.contains("?{01}0") && s.contains("[COX1]"), "{}", s);
+        // The text view opens at the edited cell.
+        t.aln.as_mut().unwrap().goto((1, 2));
+        t.cursor_to_text();
+        assert_eq!(t.editor.cursor, s.find("GGGG").unwrap() + 2);
+        t.cursor_to_aln();
+        assert_eq!(t.aln.as_ref().unwrap().cursor, (1, 2));
+        // Text → alignment.
+        let at = s.find("GGGG").unwrap();
+        t.doc.replace(at, at + 4, b"TTTT", EditKind::Other);
+        t.ensure_aln().unwrap();
+        assert_eq!(t.aln.as_ref().unwrap().aln.seqs[1], b"TTTT");
+        // Moving the cursor to the first block shows that block instead.
+        t.editor.set_cursor(0);
+        t.editor.set_cursor(text(&t).find("0(1 2)1").unwrap());
+        t.ensure_aln().unwrap();
+        assert_eq!(t.aln.as_ref().unwrap().block.as_ref().unwrap().index, 0);
     }
 }

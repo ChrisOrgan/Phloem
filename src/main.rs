@@ -24,8 +24,9 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let files: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo/window-icon.png")).expect("the window icon is a valid PNG");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Phloem").with_inner_size([1200.0, 800.0]).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_title("Phloem").with_icon(icon).with_inner_size([1200.0, 800.0]).with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native("Phloem", options, Box::new(move |cc| Ok(Box::new(phloem::app::PhloemApp::new(cc, files)))))

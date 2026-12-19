@@ -100,11 +100,13 @@ pub fn is_missing(b: u8) -> bool {
     matches!(b, b'?' | b'N' | b'n' | b'X' | b'x')
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SeqType {
     Dna,
     Rna,
     Protein,
+    /// Discrete characters such as morphology, coded as states 0–9 (and letters).
+    Standard,
 }
 
 impl SeqType {
@@ -113,16 +115,26 @@ impl SeqType {
             SeqType::Dna => "DNA",
             SeqType::Rna => "RNA",
             SeqType::Protein => "PROTEIN",
+            SeqType::Standard => "STANDARD",
         }
+    }
+
+    pub fn is_nucleotide(self) -> bool {
+        matches!(self, SeqType::Dna | SeqType::Rna)
     }
 }
 
 /// Guesses the residue type from a sample of residues.
 pub fn guess_type<'a>(seqs: impl IntoIterator<Item = &'a [u8]>) -> SeqType {
-    let (mut nuc, mut other, mut u, mut t) = (0usize, 0usize, 0usize, 0usize);
+    let (mut nuc, mut other, mut u, mut t, mut states) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut seen = 0usize;
     'outer: for s in seqs {
         for &b in s {
+            if b.is_ascii_digit() || b >= 0x80 {
+                states += 1; // a discrete state or a polymorphic set
+                seen += 1;
+                continue;
+            }
             if !b.is_ascii_alphabetic() {
                 continue;
             }
@@ -144,7 +156,9 @@ pub fn guess_type<'a>(seqs: impl IntoIterator<Item = &'a [u8]>) -> SeqType {
             }
         }
     }
-    if nuc + other == 0 || nuc * 10 >= (nuc + other) * 9 {
+    if states > nuc + other {
+        SeqType::Standard
+    } else if nuc + other == 0 || nuc * 10 >= (nuc + other) * 9 {
         if u > t {
             SeqType::Rna
         } else {
@@ -260,6 +274,7 @@ mod tests {
         assert_eq!(guess_type([b"ACGTNNACGT".as_slice()]), SeqType::Dna);
         assert_eq!(guess_type([b"ACGUUACG".as_slice()]), SeqType::Rna);
         assert_eq!(guess_type([b"MKVLAAGIWQ".as_slice()]), SeqType::Protein);
+        assert_eq!(guess_type([b"0120?1(01)2-1".as_slice()]), SeqType::Standard);
         let re = regex::Regex::new(&iupac_motif_regex("GAATTC", false).unwrap()).unwrap();
         assert!(re.is_match("ttgaattcaa"));
         let re = regex::Regex::new(&iupac_motif_regex("RGATCY", true).unwrap()).unwrap();

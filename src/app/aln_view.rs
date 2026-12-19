@@ -4,9 +4,13 @@
 use egui::{Align2, Event, Key, Modifiers, Pos2, Rect, Sense, Ui, Vec2};
 
 use super::editor::metrics;
+use super::{Action, View};
+use crate::seq::ops::{AlnOp, SeqOp};
+use super::lines::CaseOp;
 use super::style::{palette, residue_color, scrollbar, SCROLLBAR};
 use crate::seq::alphabet::SeqType;
 use crate::seq::edit;
+use crate::seq::formats::SET_BASE;
 use crate::seq::Alignment;
 
 /// What an undo step restores.
@@ -33,6 +37,22 @@ pub struct AlnView {
     renaming: Option<(usize, String)>,
     reveal: bool,
     pub message: Option<String>,
+    /// For a NEXUS matrix in interleaved blocks: the block shown.
+    pub block: Option<BlockRef>,
+    /// Counts changes, so dialogs can cache what they work out from the alignment.
+    pub edits: u64,
+    /// Taxa in the text when the view was read or last written back.
+    full_rows: usize,
+    /// Their names there, by `Alignment::ids`.
+    names_in_text: Vec<String>,
+    /// Rows selected besides those from the anchor to the cursor, and which those were.
+    /// They count only while these stay the same.
+    extra: Vec<usize>,
+    extra_at: ((usize, usize), (usize, usize)),
+    /// Whether the file is NEXUS, which can hold labels of columns.
+    pub nexus: bool,
+    pub(super) naming: Option<super::name_windows::NameEdit>,
+    pub(super) labeling: Option<super::name_windows::LabelEdit>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,14 +60,37 @@ enum DragKind {
     Cells,
     Rows,
     Cols,
+    /// Rows are being moved to before this one.
+    Move(usize),
 }
 
 const MAX_UNDO: usize = 200;
 
+/// Which interleaved block of a NEXUS matrix the view holds.
+pub struct BlockRef {
+    pub index: usize,
+    /// Columns of the full matrix the block came from.
+    pub start: usize,
+    pub end: usize,
+    /// Line ranges of every block in the text, to tell which one the cursor is in.
+    pub lines: Vec<(usize, usize)>,
+    pub label: String,
+}
+
 impl AlnView {
-    pub fn new(aln: Alignment, version: u64) -> Self {
+    pub fn new(mut aln: Alignment, version: u64) -> Self {
+        if aln.ids.is_empty() {
+            aln.ids = (0..aln.len()).collect();
+        }
         let seq_type = aln.seq_type();
         AlnView {
+            full_rows: aln.len(),
+            names_in_text: aln.names.clone(),
+            extra: Vec::new(),
+            extra_at: ((0, 0), (0, 0)),
+            nexus: false,
+            naming: None,
+            labeling: None,
             aln,
             seq_type,
             source_version: version,
@@ -62,6 +105,8 @@ impl AlnView {
             renaming: None,
             reveal: false,
             message: None,
+            block: None,
+            edits: 0,
         }
     }
 
@@ -72,15 +117,87 @@ impl AlnView {
         (r0, r1, c0, c1)
     }
 
+    /// The selected rows in ascending order, also those apart from each other.
     pub fn selected_rows(&self) -> Vec<usize> {
         let (r0, r1, _, _) = self.block();
-        (r0..=r1.min(self.aln.len().saturating_sub(1))).collect()
+        let mut rows: Vec<usize> = (r0..=r1).chain(self.extra().iter().copied()).filter(|&r| r < self.aln.len()).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    fn extra(&self) -> &[usize] {
+        if self.extra_at == (self.cursor, self.anchor) { &self.extra } else { &[] }
+    }
+
+    /// Whether whole sequences are selected.
+    pub fn whole_rows(&self) -> bool {
+        let (_, _, c0, c1) = self.block();
+        c0 == 0 && c1 + 1 >= self.aln.ncol()
+    }
+
+    /// Selects whole rows, which may be apart from each other.
+    pub fn pick(&mut self, rows: &[usize]) {
+        let (Some(&first), Some(&last)) = (rows.iter().min(), rows.iter().max()) else { return };
+        let end = self.aln.ncol().saturating_sub(1);
+        let together = last - first + 1 == rows.len();
+        // The cursor is in the one picked last.
+        let lead = *rows.last().unwrap();
+        self.anchor = (if together { first } else { lead }, 0);
+        self.cursor = (if together { last } else { lead }, end);
+        self.extra = if together { Vec::new() } else { rows.to_vec() };
+        self.extra_at = (self.cursor, self.anchor);
+    }
+
+    /// Adds a row to the selected ones, or takes it out.
+    fn toggle(&mut self, row: usize) {
+        let mut rows = if self.whole_rows() { self.selected_rows() } else { Vec::new() };
+        if rows.contains(&row) {
+            if rows.len() > 1 {
+                rows.retain(|&r| r != row);
+            }
+        } else {
+            rows.push(row);
+        }
+        self.pick(&rows);
+    }
+
+    /// Puts rows before row `gap`, in their order, and selects them.
+    pub fn move_to(&mut self, rows: &[usize], gap: usize) -> bool {
+        let order = edit::moved_to(self.aln.len(), rows, gap);
+        if order.iter().enumerate().all(|(i, &r)| i == r) {
+            return false;
+        }
+        self.push_full();
+        self.aln.select_rows(&order);
+        let first = order.iter().position(|r| *r == rows[0]).unwrap();
+        self.pick(&(first..first + rows.len()).collect::<Vec<_>>());
+        self.message = Some(match rows.len() {
+            1 => format!("Moved {} to place {}", self.aln.names[first], first + 1),
+            n => format!("Moved {} sequences to places {} to {}", n, first + 1, first + n),
+        });
+        true
+    }
+
+    /// Names that are not yet changed in the text: the old and the new.
+    pub fn renames(&self) -> Vec<(String, String)> {
+        let pairs = self.aln.ids.iter().zip(&self.aln.names);
+        pairs.filter_map(|(&id, new)| self.names_in_text.get(id).filter(|old| *old != new).map(|old| (old.clone(), new.clone()))).collect()
+    }
+
+    /// After the names were written to the text.
+    pub fn names_written(&mut self) {
+        for (&id, n) in self.aln.ids.iter().zip(&self.aln.names) {
+            if let Some(x) = self.names_in_text.get_mut(id) {
+                x.clone_from(n);
+            }
+        }
     }
 
     /// Rows the user has picked out: whole selected rows, else every row.
     pub fn rows_or_all(&self) -> Vec<usize> {
-        let (r0, r1, c0, c1) = self.block();
-        if r0 != r1 || (c0 == 0 && c1 + 1 >= self.aln.ncol()) {
+        let (r0, r1, _, _) = self.block();
+        if r0 != r1 || self.whole_rows() {
             self.selected_rows()
         } else {
             (0..self.aln.len()).collect()
@@ -88,11 +205,19 @@ impl AlnView {
     }
 
     fn push_rows(&mut self, rows: &[usize]) {
-        let snap = rows.iter().map(|&r| (r, self.aln.seqs[r].clone())).collect();
-        self.push(Undo::Rows(snap));
+        let u = self.snap(rows);
+        self.push(u);
     }
 
-    fn push_full(&mut self) {
+    /// What undoes a change to these rows. One to all of them can move labels of columns.
+    fn snap(&self, rows: &[usize]) -> Undo {
+        if rows.len() == self.aln.len() && !self.aln.labels.is_empty() {
+            return Undo::Full(Box::new(self.aln.clone()));
+        }
+        Undo::Rows(rows.iter().map(|&r| (r, self.aln.seqs[r].clone())).collect())
+    }
+
+    pub(super) fn push_full(&mut self) {
         self.push(Undo::Full(Box::new(self.aln.clone())));
     }
 
@@ -103,10 +228,25 @@ impl AlnView {
         }
         self.redo.clear();
         self.dirty = true;
+        self.edits += 1;
+    }
+
+    /// After a block was merged into the full matrix: its rows are now that matrix's
+    /// rows. If taxa were deleted or moved, older undo steps refer to rows that are no
+    /// longer there, so they are dropped (the text view can still undo the change).
+    pub fn rows_merged(&mut self) {
+        if self.aln.ids.iter().enumerate().any(|(i, &j)| i != j) || self.aln.len() != self.full_rows {
+            self.undo.clear();
+            self.redo.clear();
+        }
+        self.aln.ids = (0..self.aln.len()).collect();
+        self.full_rows = self.aln.len();
+        self.names_in_text = self.aln.names.clone();
     }
 
     fn swap(&mut self, u: Undo) -> Undo {
         self.dirty = true;
+        self.edits += 1;
         match u {
             Undo::Rows(rows) => Undo::Rows(
                 rows.into_iter()
@@ -116,7 +256,10 @@ impl AlnView {
                     })
                     .collect(),
             ),
-            Undo::Full(a) => Undo::Full(Box::new(std::mem::replace(&mut self.aln, *a))),
+            Undo::Full(a) => {
+                self.extra.clear();
+                Undo::Full(Box::new(std::mem::replace(&mut self.aln, *a)))
+            }
         }
     }
 
@@ -146,6 +289,7 @@ impl AlnView {
     /// Applies a change to the whole alignment as one undo step.
     pub fn edit_all(&mut self, f: impl FnOnce(&mut Alignment)) {
         self.push_full();
+        self.extra.clear();
         f(&mut self.aln);
         self.clamp();
     }
@@ -167,10 +311,11 @@ impl AlnView {
     }
 
     pub fn delete_selected_rows(&mut self) {
-        let (r0, r1, _, _) = self.block();
-        self.edit_all(|a| edit::delete_rows(a, r0, r1));
-        self.anchor.0 = r0;
-        self.cursor.0 = r0;
+        let rows = self.selected_rows();
+        self.edit_all(|a| edit::delete_rows(a, &rows));
+        let first = rows.first().copied().unwrap_or(0);
+        self.anchor.0 = first;
+        self.cursor.0 = first;
         self.clamp();
     }
 
@@ -186,7 +331,7 @@ impl AlnView {
         }
         let (r, c) = self.cursor;
         let (r0, r1, c0, c1) = self.block();
-        let res = self.aln.get(r, c).map(|b| (b as char).to_string()).unwrap_or_else(|| "·".into());
+        let res = self.aln.get(r, c).map(|b| self.aln.cell_text(b)).unwrap_or_else(|| "·".into());
         let mut s = format!(
             "{} · seq {}/{} · col {}/{} · residue {} '{}'",
             self.aln.names[r],
@@ -197,15 +342,109 @@ impl AlnView {
             edit::residue_number(&self.aln, r, c),
             res
         );
-        if r0 != r1 || c0 != c1 {
+        if let Some(l) = self.aln.labels.get(c).filter(|_| r0 == r1 && c0 == c1) {
+            let state = self.aln.get(r, c).and_then(|b| l.state(b));
+            match (l.name.as_str(), state) {
+                ("", None) => {}
+                (n, None) => s += &format!(" · {}", n),
+                ("", Some(x)) => s += &format!(" · {}", x),
+                (n, Some(x)) => s += &format!(" · {}: {}", n, x),
+            }
+        }
+        let rows = self.selected_rows().len();
+        if rows > 1 && self.whole_rows() {
+            s += &format!(" · {} sequences selected", rows);
+        } else if r0 != r1 || c0 != c1 {
             s += &format!(" · {} × {} selected", r1 - r0 + 1, c1 - c0 + 1);
+        }
+        if let Some(b) = &self.block {
+            s = format!("Block {}/{} {}· {}", b.index + 1, b.lines.len(), if b.label.is_empty() { String::new() } else { format!("{} ", b.label) }, s);
         }
         s
     }
+
+    /// The selected cells as FASTA, polymorphic sets written out.
+    pub fn copy_text(&self) -> String {
+        let (_, _, c0, c1) = self.block();
+        let mut out = String::new();
+        for r in self.selected_rows() {
+            let s = &self.aln.seqs[r];
+            let part = s.get(c0.min(s.len())..(c1 + 1).min(s.len())).unwrap_or(&[]);
+            out += &format!(">{}\n{}\n", self.aln.names[r], part.iter().map(|&b| self.aln.cell_text(b)).collect::<String>());
+        }
+        out
+    }
+
+    /// Selects `cell` unless it is already inside the selection (for right-clicks).
+    fn select_for_menu(&mut self, cell: (usize, usize)) {
+        let (r0, r1, c0, c1) = self.block();
+        if !(cell.0 >= r0 && cell.0 <= r1 && cell.1 >= c0 && cell.1 <= c1) {
+            self.cursor = cell;
+            self.anchor = cell;
+        }
+    }
+
+    pub fn insert_gap(&mut self) {
+        type_char(self, ' ');
+    }
+
+    pub fn delete_gap_before(&mut self) {
+        let rows = self.selected_rows();
+        let (_, _, c0, _) = self.block();
+        let snap = self.snap(&rows);
+        if edit::delete_gap_before(&mut self.aln, &rows, c0) {
+            self.push(snap);
+            self.cursor.1 -= 1;
+            self.anchor.1 -= 1;
+        } else {
+            self.message = Some("There is no gap to the left of the selection".into());
+        }
+    }
+
+    pub fn delete_cells(&mut self) {
+        let (r0, r1, c0, c1) = self.block();
+        let rows = self.selected_rows();
+        self.push_rows(&rows);
+        edit::delete_cells(&mut self.aln, &rows, c0, c1);
+        self.cursor = (r0, c0);
+        self.anchor = (r1, c0);
+        self.clamp();
+    }
+
+    pub fn move_rows(&mut self, up: bool) {
+        let rows = self.selected_rows();
+        let before = self.aln.clone();
+        if edit::move_rows(&mut self.aln, &rows, up) {
+            self.push(Undo::Full(Box::new(before)));
+            let shift = |x: usize| if up { x - 1 } else { x + 1 };
+            let extra: Vec<usize> = self.extra().iter().map(|&r| shift(r)).collect();
+            self.cursor.0 = shift(self.cursor.0);
+            self.anchor.0 = shift(self.anchor.0);
+            (self.extra, self.extra_at) = (extra, (self.cursor, self.anchor));
+            self.reveal = true;
+        }
+    }
+
+    /// Puts the cursor on a cell and scrolls it into view.
+    pub fn goto(&mut self, cell: (usize, usize)) {
+        self.cursor = cell;
+        self.anchor = cell;
+        self.clamp();
+        self.reveal = true;
+    }
+
+    pub fn start_rename(&mut self) {
+        let r = self.cursor.0;
+        if r < self.aln.len() {
+            self.renaming = Some((r, self.aln.names[r].clone()));
+        }
+    }
 }
 
+pub(super) const LABEL_NOTE: &str = "Double click column to add labels";
+
 /// Shows the alignment and handles its input.
-pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: bool) {
+pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: bool, actions: &mut Vec<Action>) {
     let pal = palette(ui.visuals().dark_mode);
     let m = metrics(ui, font_size);
     let cw = (m.char_w + 3.0).round();
@@ -215,7 +454,13 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
 
     let longest = v.aln.names.iter().map(|n| n.chars().count()).max().unwrap_or(4).clamp(6, 36);
     let name_w = longest as f32 * m.char_w + 16.0;
-    let ruler_h = rh + 4.0;
+    // Labels of columns stand on end above their numbers.
+    let small_w = m.char_w * 0.8;
+    let letters = v.aln.labels.iter().map(|l| l.name.chars().count()).max().unwrap_or(0).min(18);
+    let band = if letters > 0 { letters as f32 * small_w + 8.0 } else { 0.0 };
+    // A line above them tells how to make them.
+    let note = if v.nexus && v.aln.ncol() > 0 { small_w * 2.0 + 4.0 } else { 0.0 };
+    let ruler_h = rh + 4.0 + band + note;
     let names = Rect::from_min_max(Pos2::new(full.left(), full.top() + ruler_h), Pos2::new(full.left() + name_w, full.bottom() - SCROLLBAR));
     let ruler = Rect::from_min_max(Pos2::new(names.right(), full.top()), Pos2::new(full.right() - SCROLLBAR, full.top() + ruler_h));
     let cells = Rect::from_min_max(Pos2::new(names.right(), names.top()), Pos2::new(full.right() - SCROLLBAR, names.bottom()));
@@ -246,7 +491,7 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
     }
 
     // Mouse.
-    let shift = ui.input(|i| i.modifiers.shift);
+    let (shift, command) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
     let row_at = |v: &AlnView, y: f32| (((y - cells.top()) / rh) as f64 + v.scroll_row).max(0.0) as usize;
     let col_at = |v: &AlnView, x: f32| (((x - cells.left()) / cw) as f64 + v.scroll_col).max(0.0) as usize;
     let last_row = nrow.saturating_sub(1);
@@ -267,8 +512,18 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
         }
         if let Some(p) = name_resp.interact_pointer_pos() {
             let r = row_at(v, p.y).min(last_row);
-            if name_resp.double_clicked() {
+            // Two quick clicks on different names are not a double click.
+            if name_resp.clicked() && command {
+                v.toggle(r);
+            } else if name_resp.double_clicked() && v.whole_rows() && v.selected_rows() == [r] {
                 v.renaming = Some((r, v.aln.names[r].clone()));
+            } else if name_resp.drag_started() && !shift {
+                // A name that is dragged moves its sequence, or all those selected with it.
+                let from = ui.input(|i| i.pointer.press_origin()).map_or(r, |o| row_at(v, o.y).min(last_row));
+                if !v.whole_rows() || !v.selected_rows().contains(&from) {
+                    v.pick(&[from]);
+                }
+                v.drag = Some(DragKind::Move(from));
             } else if name_resp.drag_started() || name_resp.clicked() {
                 if !shift {
                     v.anchor = (r, 0);
@@ -276,6 +531,20 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
                 v.anchor.1 = 0;
                 v.cursor = (r, last_col);
                 v.drag = Some(DragKind::Rows);
+            } else if let (true, Some(DragKind::Move(_))) = (name_resp.dragged(), v.drag) {
+                let y = ((p.y - cells.top()) / rh) as f64 + v.scroll_row;
+                v.drag = Some(DragKind::Move(y.round().clamp(0.0, nrow as f64) as usize));
+                // Past the ends the list scrolls, slowly enough to aim.
+                let past = if p.y < cells.top() { p.y - cells.top() } else { (p.y - cells.bottom()).max(0.0) };
+                if past != 0.0 {
+                    let most = (nrow as f64 + 1.0 - vis_rows).max(0.0);
+                    v.scroll_row = (v.scroll_row + (past / rh).clamp(-2.0, 2.0) as f64 * 0.3).clamp(0.0, most);
+                    ui.ctx().request_repaint();
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    v.drag = None;
+                }
             } else if name_resp.dragged() && v.drag == Some(DragKind::Rows) {
                 v.cursor = (r, last_col);
                 autoscroll(v, p, cells);
@@ -283,7 +552,9 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
         }
         if let Some(p) = ruler_resp.interact_pointer_pos() {
             let c = col_at(v, p.x).min(last_col);
-            if ruler_resp.drag_started() || ruler_resp.clicked() {
+            if ruler_resp.double_clicked() && v.block() == (0, last_row, c, c) {
+                v.open_labels(c);
+            } else if ruler_resp.drag_started() || ruler_resp.clicked() {
                 if !shift {
                     v.anchor = (0, c);
                 }
@@ -297,7 +568,47 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
         }
     }
     if resp.drag_stopped() || name_resp.drag_stopped() || ruler_resp.drag_stopped() {
-        v.drag = None;
+        if let Some(DragKind::Move(gap)) = v.drag.take() {
+            let rows = v.selected_rows();
+            v.move_to(&rows, gap);
+        }
+    }
+    if let (Some(p), true) = (ruler_resp.hover_pos(), v.nexus && ncol > 0) {
+        let c = col_at(v, p.x);
+        if c < ncol {
+            ruler_resp.clone().on_hover_ui_at_pointer(|ui| {
+                let l = v.aln.labels.get(c).cloned().unwrap_or_default();
+                ui.label(format!("Column {}{}{}", c + 1, if l.name.is_empty() { "" } else { ": " }, l.name));
+                for (k, s) in l.states.iter().enumerate().filter(|s| !s.1.is_empty()) {
+                    ui.label(format!("{}  {}", k, s));
+                }
+                ui.weak("Double-click to label the columns");
+            });
+        }
+    }
+
+    // Right-click: select what is under the pointer (unless it is already selected),
+    // then show the menu.
+    if nrow > 0 && ncol > 0 {
+        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+            let (r, c) = (row_at(v, p.y).min(last_row), col_at(v, p.x).min(last_col));
+            if resp.secondary_clicked() {
+                v.select_for_menu((r, c));
+            } else if name_resp.secondary_clicked() {
+                if !(v.whole_rows() && v.selected_rows().contains(&r)) {
+                    v.pick(&[r]);
+                }
+            } else if ruler_resp.secondary_clicked() {
+                let (r0, r1, c0, c1) = v.block();
+                if !(c >= c0 && c <= c1 && r0 == 0 && r1 >= last_row) {
+                    v.anchor = (0, c);
+                    v.cursor = (last_row, c);
+                }
+            }
+        }
+        for r in [&resp, &name_resp, &ruler_resp] {
+            r.context_menu(|ui| context_menu(ui, v, actions));
+        }
     }
 
     // Scrolling.
@@ -319,13 +630,14 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
             v.scroll_col = c - vis_cols + 2.0;
         }
     }
+    // Background first: the scroll bars are drawn on top of it.
+    ui.painter_at(full).rect_filled(full, 0.0, pal.gutter_bg);
     scrollbar(ui, vbar, id.with("vbar"), true, &mut v.scroll_row, nrow as f64 + 2.0, vis_rows);
     scrollbar(ui, hbar, id.with("hbar"), false, &mut v.scroll_col, ncol as f64 + 4.0, vis_cols);
     v.scroll_row = v.scroll_row.max(0.0);
     v.scroll_col = v.scroll_col.max(0.0);
 
     // Painting.
-    ui.painter_at(full).rect_filled(full, 0.0, pal.gutter_bg);
     let p_cells = ui.painter_at(cells);
     let p_names = ui.painter_at(names);
     let p_ruler = ui.painter_at(ruler);
@@ -343,11 +655,19 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
     let y_of = |r: usize| cells.top() + (r as f32 - top as f32 - rfrac) * rh;
     let small = egui::FontId::monospace((font_size * 0.8).max(8.0));
 
-    // Ruler: a tick every 10 columns, numbered.
+    let picked = v.extra().to_vec();
+
+    // Ruler: labels, and a tick every 10 columns, numbered.
     for c in left..(left + nvc).min(ncol) {
         let x = x_of(c);
         if c >= c0 && c <= c1 && (r0 != r1 || c0 != c1) {
             p_ruler.rect_filled(Rect::from_min_size(Pos2::new(x, ruler.top()), Vec2::new(cw, ruler_h)), 0.0, pal.selection);
+        }
+        if let Some(l) = v.aln.labels.get(c).filter(|l| !l.name.is_empty()) {
+            let name: String = if l.name.chars().count() > letters { l.name.chars().take(letters - 1).chain(['…']).collect() } else { l.name.clone() };
+            let g = p_ruler.layout_no_wrap(name, small.clone(), pal.header);
+            let at = Pos2::new(x + (cw - g.size().y) / 2.0, ruler.top() + note + band - 2.0);
+            p_ruler.add(egui::epaint::TextShape::new(at, g, pal.header).with_angle(-std::f32::consts::FRAC_PI_2));
         }
         if (c + 1) % 10 == 0 || c == 0 {
             p_ruler.line_segment([Pos2::new(x + cw / 2.0, ruler.bottom() - 5.0), Pos2::new(x + cw / 2.0, ruler.bottom())], (1.0, pal.gutter_text));
@@ -357,11 +677,16 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
         }
     }
 
+    if note > 0.0 {
+        p_ruler.rect_filled(Rect::from_min_size(ruler.min, Vec2::new(ruler.width(), note)), 0.0, pal.gutter_bg);
+        p_ruler.text(Pos2::new(ruler.left() + 4.0, ruler.top() + note / 2.0), Align2::LEFT_CENTER, LABEL_NOTE, small.clone(), pal.gutter_text);
+    }
+
     for r in top..(top + nvr).min(nrow) {
         let y = y_of(r);
         // Name.
         let name_rect = Rect::from_min_size(Pos2::new(names.left(), y), Vec2::new(name_w, rh));
-        if r >= r0 && r <= r1 && (c0 == 0 && c1 + 1 >= ncol || r == v.cursor.0) {
+        if r >= r0 && r <= r1 && (c0 == 0 && c1 + 1 >= ncol || r == v.cursor.0) || picked.contains(&r) {
             p_names.rect_filled(name_rect, 0.0, pal.selection);
         }
         let name: String = v.aln.names[r].chars().take(longest).collect();
@@ -379,7 +704,7 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
                     p_cells.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw, rh)), 0.0, bg);
                 }
             }
-            text.push(b.map(|b| b as char).unwrap_or(' '));
+            text.push(b.map(|b| if b >= SET_BASE { '&' } else { b as char }).unwrap_or(' '));
         }
         // Letters, one per cell, centred.
         for (k, ch) in text.chars().enumerate() {
@@ -387,7 +712,7 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
                 continue;
             }
             let x = x_of(first + k) + cw / 2.0;
-            let tc = if color && residue_color(ch as u8, v.seq_type).is_some() { pal.residue_text } else { pal.text };
+            let tc = if color && (ch == '&' || residue_color(ch as u8, v.seq_type).is_some()) { pal.residue_text } else { pal.text };
             p_cells.text(Pos2::new(x, y + rh / 2.0), Align2::CENTER_CENTER, ch, m.font.clone(), tc);
         }
     }
@@ -398,6 +723,27 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
         if r0 != r1 || c0 != c1 {
             p_cells.rect_filled(sel, 0.0, pal.selection);
             p_cells.rect_stroke(sel, 0.0, egui::Stroke::new(1.5_f32, pal.cursor));
+        }
+        for &r in picked.iter().filter(|&&r| r != r0 && r + 1 >= top && r <= top + nvr) {
+            let row = Rect::from_min_max(Pos2::new(x_of(0), y_of(r)), Pos2::new(x_of(ncol), y_of(r + 1)));
+            p_cells.rect_filled(row, 0.0, pal.selection);
+            p_cells.rect_stroke(row, 0.0, egui::Stroke::new(1.5_f32, pal.cursor));
+        }
+        // Where the dragged sequences go, and what is dragged.
+        if let Some(DragKind::Move(gap)) = v.drag {
+            let y = y_of(gap).clamp(names.top() + 1.0, names.bottom() - 1.0);
+            let line = egui::Stroke::new(2.5_f32, pal.cursor);
+            p_names.line_segment([Pos2::new(names.left(), y), Pos2::new(names.right(), y)], line);
+            p_cells.line_segment([Pos2::new(cells.left(), y), Pos2::new(x_of(ncol).min(cells.right()), y)], line);
+            if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+                let rows = v.selected_rows();
+                let what = if rows.len() == 1 { v.aln.names[rows[0]].chars().take(40).collect() } else { format!("{} sequences", rows.len()) };
+                let over = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, id.with("dragged")));
+                let g = over.layout_no_wrap(what, m.font.clone(), pal.text);
+                let r = Rect::from_min_size(p + Vec2::new(14.0, 6.0), g.size() + Vec2::new(12.0, 6.0));
+                over.rect(r, 4.0, pal.gutter_bg, egui::Stroke::new(1.0_f32, pal.gutter_text));
+                over.galley(r.min + Vec2::new(6.0, 3.0), g, pal.text);
+            }
         }
         let cur = Rect::from_min_size(Pos2::new(x_of(v.cursor.1), y_of(v.cursor.0)), Vec2::new(cw, rh));
         let stroke = if focused { egui::Stroke::new(2.0_f32, pal.cursor) } else { egui::Stroke::new(1.0_f32, pal.gutter_text) };
@@ -421,14 +767,15 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
             });
         });
         if done {
-            if name.trim() != v.aln.names[r] && !name.trim().is_empty() {
-                v.push_full();
-                v.aln.names[r] = name.trim().to_string();
+            let new = name.trim().to_string();
+            if !new.is_empty() && r < v.aln.len() && new != v.aln.names[r] && !v.rename(vec![(r, new)]) {
+                v.renaming = Some((r, name));
             }
         } else if keep {
             v.renaming = Some((r, name));
         }
     }
+    super::name_windows::show(ui.ctx(), v);
 }
 
 fn autoscroll(v: &mut AlnView, p: Pos2, cells: Rect) {
@@ -453,17 +800,7 @@ fn keys(ui: &Ui, v: &mut AlnView, page: usize) {
                     type_char(v, ch);
                 }
             }
-            Event::Copy => {
-                // Copy the selected block as FASTA.
-                let (r0, r1, c0, c1) = v.block();
-                let mut out = String::new();
-                for r in r0..=r1.min(v.aln.len().saturating_sub(1)) {
-                    let s = &v.aln.seqs[r];
-                    let part = s.get(c0.min(s.len())..(c1 + 1).min(s.len())).unwrap_or(&[]);
-                    out += &format!(">{}\n{}\n", v.aln.names[r], String::from_utf8_lossy(part));
-                }
-                ui.ctx().copy_text(out);
-            }
+            Event::Copy => ui.ctx().copy_text(v.copy_text()),
             Event::Key { key, pressed: true, modifiers, .. } => key_press(v, key, modifiers, page),
             _ => {}
         }
@@ -483,7 +820,7 @@ fn type_char(v: &mut AlnView, ch: char) {
         v.cursor.1 += 1;
         v.anchor.1 += 1;
         v.reveal = true;
-    } else if ch.is_ascii_alphabetic() || "-?*.".contains(ch) {
+    } else if ch.is_ascii_alphanumeric() || "-?*.".contains(ch) {
         // Overwrite the cell at the cursor and move right.
         let (r, c) = v.cursor;
         v.push_rows(&[r]);
@@ -517,9 +854,9 @@ fn key_press(v: &mut AlnView, key: Key, m: Modifiers, page: usize) {
         // Alt/Option + arrows slide the selected block into neighbouring gaps.
         Key::ArrowLeft | Key::ArrowRight if m.alt => {
             let right = key == Key::ArrowRight;
-            let snap: Vec<(usize, Vec<u8>)> = rows.iter().map(|&r| (r, v.aln.seqs[r].clone())).collect();
+            let snap = v.snap(&rows);
             if edit::slide_block(&mut v.aln, &rows, c0, c1, right) {
-                v.push(Undo::Rows(snap));
+                v.push(snap);
                 let shift = |x: usize| if right { x + 1 } else { x - 1 };
                 v.cursor.1 = shift(v.cursor.1);
                 v.anchor.1 = shift(v.anchor.1);
@@ -530,15 +867,7 @@ fn key_press(v: &mut AlnView, key: Key, m: Modifiers, page: usize) {
         }
         // Ctrl/Cmd + up/down move the selected sequences.
         Key::ArrowUp | Key::ArrowDown if m.command => {
-            let up = key == Key::ArrowUp;
-            let before = v.aln.clone();
-            if edit::move_rows(&mut v.aln, r0, r1, up) {
-                v.push(Undo::Full(Box::new(before)));
-                let shift = |x: usize| if up { x - 1 } else { x + 1 };
-                v.cursor.0 = shift(v.cursor.0);
-                v.anchor.0 = shift(v.anchor.0);
-                v.reveal = true;
-            }
+            v.move_rows(key == Key::ArrowUp);
         }
         Key::ArrowLeft => moved = Some((r, c.saturating_sub(1))),
         Key::ArrowRight => moved = Some((r, (c + 1).min(last_col))),
@@ -550,9 +879,9 @@ fn key_press(v: &mut AlnView, key: Key, m: Modifiers, page: usize) {
         Key::End => moved = Some(if m.command { (last_row, last_col) } else { (r, v.aln.seqs[r].len().saturating_sub(1)) }),
         Key::Backspace => {
             // Remove a gap to the left of the block (never a residue).
-            let snap: Vec<(usize, Vec<u8>)> = rows.iter().map(|&r| (r, v.aln.seqs[r].clone())).collect();
+            let snap = v.snap(&rows);
             if edit::delete_gap_before(&mut v.aln, &rows, c0) {
-                v.push(Undo::Rows(snap));
+                v.push(snap);
                 v.cursor.1 -= 1;
                 v.anchor.1 -= 1;
                 v.reveal = true;
@@ -580,5 +909,204 @@ fn key_press(v: &mut AlnView, key: Key, m: Modifiers, page: usize) {
             v.anchor = p;
         }
         v.reveal = true;
+    }
+}
+
+/// The right-click menu of the alignment view.
+fn context_menu(ui: &mut Ui, v: &mut AlnView, actions: &mut Vec<Action>) {
+    super::menu_style(ui, 0.0);
+    let (r0, r1, c0, _) = v.block();
+    let whole_rows = v.whole_rows();
+    let item = |ui: &mut Ui, label: &str, short: &str, enabled: bool| -> bool {
+        let clicked = ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(short)).clicked();
+        if clicked {
+            ui.close_menu();
+        }
+        clicked
+    };
+    if item(ui, "Copy as FASTA", "Ctrl+C", true) {
+        ui.ctx().copy_text(v.copy_text());
+    }
+    if item(ui, "Select all", "Ctrl+A", true) {
+        v.select_all();
+    }
+    ui.separator();
+    if item(ui, "Align sequences…", "", true) {
+        actions.push(Action::AlignWindow);
+    }
+    if item(ui, "Neighbor-joining tree…", "", true) {
+        actions.push(Action::TreeWindow);
+    }
+    if item(ui, "BLAST search…", "", true) {
+        actions.push(Action::BlastWindow);
+    }
+    ui.separator();
+    if item(ui, "Insert gap", "Space", true) {
+        v.insert_gap();
+    }
+    if item(ui, "Remove gap to the left", "Backspace", true) {
+        v.delete_gap_before();
+    }
+    if item(ui, "Delete selected cells", "Delete", !whole_rows) {
+        v.delete_cells();
+    }
+    if item(ui, "Delete selected sequences", "", true) {
+        v.delete_selected_rows();
+    }
+    if item(ui, "Delete selected columns", "", true) {
+        v.delete_selected_columns();
+    }
+    if item(ui, "Remove incomplete sequences…", "", true) {
+        actions.push(Action::Prune);
+    }
+    ui.separator();
+    let rows = v.selected_rows();
+    if item(ui, "Rename sequence…", "Double-click name", rows.len() == 1) {
+        v.start_rename();
+    }
+    if item(ui, "Change names…", "", true) {
+        v.open_names();
+        if let Some(e) = v.naming.as_mut() {
+            e.all = false;
+        }
+    }
+    super::menu(ui, if rows.len() == 1 { "Case of name" } else { "Case of names" }, 0.0, |ui| {
+        for c in CaseOp::ALL {
+            if ui.button(c.label()).clicked() {
+                v.name_case(c);
+                ui.close_menu();
+            }
+        }
+    });
+    if item(ui, "Label columns…", "Double-click ruler", v.nexus) {
+        v.open_labels(if whole_rows { 0 } else { c0 });
+    }
+    ui.separator();
+    if item(ui, "Move sequences up", "Ctrl+↑", rows[0] > 0) {
+        v.move_rows(true);
+    }
+    if item(ui, "Move sequences down", "Ctrl+↓", rows[rows.len() - 1] + 1 < v.aln.len()) {
+        v.move_rows(false);
+    }
+    super::menu(ui, "Sort sequences", 0.0, |ui| super::sort_menu(ui, Some((v.cursor, (r0, r1))), actions));
+    ui.separator();
+    super::menu(ui, "Sequence", 240.0, |ui| {
+        super::note(ui, "Applies to the selected sequences");
+        for op in [SeqOp::ReverseComplement, SeqOp::Complement, SeqOp::Reverse, SeqOp::Upper, SeqOp::Lower] {
+            if ui.button(op.label()).clicked() {
+                actions.push(Action::Seq(op));
+                ui.close_menu();
+            }
+        }
+    });
+    super::menu(ui, "Alignment", 240.0, |ui| {
+        if ui.button("Statistics").clicked() {
+            actions.push(Action::AlnStats);
+            ui.close_menu();
+        }
+        if ui.button("Consensus sequence").clicked() {
+            actions.push(Action::Consensus(false));
+            ui.close_menu();
+        }
+        for op in [AlnOp::RemoveGapOnlyColumns, AlnOp::RemoveDuplicates] {
+            if ui.button(op.label()).clicked() {
+                actions.push(Action::Aln(op));
+                ui.close_menu();
+            }
+        }
+    });
+    ui.separator();
+    if item(ui, "Undo", "Ctrl+Z", !v.undo.is_empty()) {
+        v.undo();
+    }
+    if item(ui, "Redo", "Ctrl+Y", !v.redo.is_empty()) {
+        v.redo();
+    }
+    if item(ui, "Back to text view", "Ctrl+Shift+T", true) {
+        actions.push(Action::SetView(View::Text));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seq::labels::Label;
+
+    fn view(names: &str) -> AlnView {
+        let mut a = Alignment::default();
+        names.chars().for_each(|c| a.push(c, vec![b'0'; 4]));
+        AlnView::new(a, 1)
+    }
+
+    fn names(v: &AlnView) -> String {
+        v.aln.names.concat()
+    }
+
+    #[test]
+    fn rows_apart_are_selected_and_moved() {
+        let mut v = view("abcdef");
+        v.goto((1, 2));
+        v.toggle(1); // a cell was selected, now a row
+        assert_eq!((v.selected_rows(), v.whole_rows()), (vec![1], true));
+        v.toggle(4);
+        v.toggle(3);
+        assert_eq!((v.selected_rows(), v.cursor.0), (vec![1, 3, 4], 3));
+        v.toggle(3);
+        assert_eq!(v.selected_rows(), [1, 4]);
+        assert!(v.status().contains("2 sequences selected") && v.copy_text().matches('>').count() == 2);
+        // Dropped before row 3: they come together there.
+        assert!(v.move_to(&[1, 4], 3));
+        assert_eq!((names(&v).as_str(), v.selected_rows()), ("acbedf", vec![2, 3]));
+        assert!(!v.move_to(&[2, 3], 2) && !v.move_to(&[2, 3], 3) && !v.move_to(&[2, 3], 4));
+        v.move_to(&[2, 3], 6);
+        assert_eq!(names(&v), "acdfbe");
+        v.move_to(&[4, 5], 0);
+        assert_eq!(names(&v), "beacdf");
+        (0..3).for_each(|_| v.undo());
+        assert_eq!(names(&v), "abcdef");
+        // Steps up and down keep their distance.
+        v.pick(&[0, 2]);
+        v.move_rows(true);
+        assert_eq!(names(&v), "abcdef");
+        v.move_rows(false);
+        assert_eq!((names(&v).as_str(), v.selected_rows()), ("badcef", vec![1, 3]));
+        v.delete_selected_rows();
+        assert_eq!((names(&v).as_str(), v.selected_rows()), ("bdef", vec![1]));
+        // Another click ends the selection of rows apart.
+        v.pick(&[0, 3]);
+        v.goto((2, 1));
+        assert_eq!(v.selected_rows(), [2]);
+        v.pick(&[0, 3]);
+        v.name_case(CaseOp::Upper);
+        assert_eq!((names(&v).as_str(), v.selected_rows()), ("BdeF", vec![0, 3]));
+        assert_eq!(v.renames(), [("b".to_string(), "B".to_string()), ("f".into(), "F".into())]);
+        v.undo();
+        assert!(names(&v) == "bdef" && v.renames().is_empty());
+    }
+
+    #[test]
+    fn labels_stay_with_their_columns() {
+        let mut v = view("ab");
+        let label = |n: &str| Label { name: n.into(), states: vec!["no".into()] };
+        v.aln.labels = vec![label("w"), label("x"), label("y"), label("z")];
+        let got = |v: &AlnView| v.aln.labels.iter().map(|l| if l.name.is_empty() { "-" } else { &l.name }).collect::<String>();
+        assert!(v.status().ends_with(" · w: no"));
+        (v.anchor, v.cursor) = ((0, 1), (1, 1));
+        v.insert_gap();
+        assert_eq!(got(&v), "w-xyz");
+        v.delete_gap_before();
+        assert_eq!(got(&v), "wxyz");
+        v.delete_selected_columns();
+        assert_eq!(got(&v), "wyz");
+        v.undo();
+        v.undo();
+        v.undo();
+        assert_eq!((got(&v).as_str(), v.aln.ncol()), ("wxyz", 4));
+        // A gap in one row does not move them.
+        v.goto((0, 1));
+        v.insert_gap();
+        assert_eq!(got(&v), "wxyz");
+        AlnOp::KeepCodonPosition(1).apply(&mut v.aln);
+        assert_eq!(got(&v), "wz");
     }
 }

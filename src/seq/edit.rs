@@ -3,6 +3,12 @@
 
 use super::alphabet::is_gap;
 use super::formats::Alignment;
+use super::labels::Label;
+
+/// Whether a change to these rows is one to whole columns, so that their labels move too.
+fn labels_move(a: &Alignment, rows: &[usize]) -> bool {
+    rows.len() == a.len() && !a.labels.is_empty()
+}
 
 fn ensure_len(s: &mut Vec<u8>, n: usize) {
     if s.len() < n {
@@ -19,6 +25,9 @@ pub fn set_cell(a: &mut Alignment, row: usize, col: usize, b: u8) {
 
 /// Inserts `n` gaps before `col` in each row.
 pub fn insert_gaps(a: &mut Alignment, rows: &[usize], col: usize, n: usize) {
+    if labels_move(a, rows) && col < a.labels.len() {
+        a.labels.splice(col..col, std::iter::repeat(Label::default()).take(n));
+    }
     for &r in rows {
         let s = &mut a.seqs[r];
         ensure_len(s, col);
@@ -28,6 +37,10 @@ pub fn insert_gaps(a: &mut Alignment, rows: &[usize], col: usize, n: usize) {
 
 /// Deletes cells `c0..=c1` in each row, shifting the rest left.
 pub fn delete_cells(a: &mut Alignment, rows: &[usize], c0: usize, c1: usize) {
+    if labels_move(a, rows) && c0 < a.labels.len() {
+        let e = (c1 + 1).min(a.labels.len());
+        a.labels.drain(c0..e);
+    }
     for &r in rows {
         let s = &mut a.seqs[r];
         if c0 < s.len() {
@@ -42,6 +55,9 @@ pub fn delete_cells(a: &mut Alignment, rows: &[usize], c0: usize, c1: usize) {
 pub fn delete_gap_before(a: &mut Alignment, rows: &[usize], col: usize) -> bool {
     if col == 0 || rows.iter().any(|&r| a.seqs[r].get(col - 1).map(|&b| !is_gap(b)).unwrap_or(false)) {
         return false;
+    }
+    if labels_move(a, rows) && col <= a.labels.len() {
+        a.labels.remove(col - 1);
     }
     for &r in rows {
         let s = &mut a.seqs[r];
@@ -61,6 +77,13 @@ pub fn slide_block(a: &mut Alignment, rows: &[usize], c0: usize, c1: usize, righ
     let probe = if right { c1 + 1 } else { c0 - 1 };
     if rows.iter().any(|&r| a.seqs[r].get(probe).map(|&b| !is_gap(b)).unwrap_or(false)) {
         return false;
+    }
+    if labels_move(a, rows) {
+        let n = a.labels.len().max(c1 + 2);
+        a.labels.resize(n, Label::default());
+        let (from, to) = if right { (c1 + 1, c0) } else { (c0 - 1, c1) };
+        let l = a.labels.remove(from);
+        a.labels.insert(to, l);
     }
     for &r in rows {
         let s = &mut a.seqs[r];
@@ -82,29 +105,34 @@ pub fn delete_columns(a: &mut Alignment, c0: usize, c1: usize) {
     delete_cells(a, &rows, c0, c1);
 }
 
-/// Deletes rows `r0..=r1`.
-pub fn delete_rows(a: &mut Alignment, r0: usize, r1: usize) {
-    let e = (r1 + 1).min(a.len());
-    a.names.drain(r0..e);
-    a.seqs.drain(r0..e);
+/// Deletes these rows.
+pub fn delete_rows(a: &mut Alignment, rows: &[usize]) {
+    let keep: Vec<usize> = (0..a.len()).filter(|r| !rows.contains(r)).collect();
+    a.select_rows(&keep);
 }
 
-/// Moves rows `r0..=r1` up or down by one. Returns false at the edge.
-pub fn move_rows(a: &mut Alignment, r0: usize, r1: usize, up: bool) -> bool {
+/// Moves these rows, in ascending order, up or down by one. Returns false at the edge.
+pub fn move_rows(a: &mut Alignment, rows: &[usize], up: bool) -> bool {
+    let mut idx: Vec<usize> = (0..a.len()).collect();
     if up {
-        if r0 == 0 {
+        if rows.first().map_or(true, |&r| r == 0) {
             return false;
         }
-        a.names[r0 - 1..=r1].rotate_left(1);
-        a.seqs[r0 - 1..=r1].rotate_left(1);
+        rows.iter().for_each(|&r| idx.swap(r - 1, r));
     } else {
-        if r1 + 1 >= a.len() {
+        if rows.last().map_or(true, |&r| r + 1 >= a.len()) {
             return false;
         }
-        a.names[r0..=r1 + 1].rotate_right(1);
-        a.seqs[r0..=r1 + 1].rotate_right(1);
+        rows.iter().rev().for_each(|&r| idx.swap(r, r + 1));
     }
+    a.select_rows(&idx);
     true
+}
+
+/// The order of `n` rows after `rows` (ascending) were put before row `gap`.
+pub fn moved_to(n: usize, rows: &[usize], gap: usize) -> Vec<usize> {
+    let moves = |r: &usize| rows.binary_search(r).is_ok();
+    (0..gap.min(n)).filter(|r| !moves(r)).chain(rows.iter().copied()).chain((gap.min(n)..n).filter(|r| !moves(r))).collect()
 }
 
 /// Number of residues (non-gap cells) in `row` up to and including `col`.
@@ -152,13 +180,13 @@ mod tests {
     #[test]
     fn rows_and_columns() {
         let mut a = aln();
-        assert!(move_rows(&mut a, 1, 2, true));
+        assert!(move_rows(&mut a, &(1..=2).collect::<Vec<_>>(), true));
         assert_eq!(a.names, vec!["y", "z", "x"]);
-        assert!(move_rows(&mut a, 0, 0, false));
+        assert!(move_rows(&mut a, &(0..=0).collect::<Vec<_>>(), false));
         assert_eq!(a.names, vec!["z", "y", "x"]);
         delete_columns(&mut a, 0, 1);
         assert_eq!(a.seqs[2], b"-GT");
-        delete_rows(&mut a, 0, 1);
+        delete_rows(&mut a, &(0..=1).collect::<Vec<_>>());
         assert_eq!(a.names, vec!["x"]);
         assert_eq!(residue_number(&aln(), 0, 3), 3);
     }

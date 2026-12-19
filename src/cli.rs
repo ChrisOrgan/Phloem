@@ -6,21 +6,31 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use crate::lint;
+use crate::seq::convert::{self, Names};
 use crate::seq::formats::{self, Format};
 use crate::seq::stats;
 use crate::text::Document;
 
-pub const COMMANDS: [&str; 5] = ["convert", "stats", "info", "help", "--help"];
+pub const COMMANDS: [&str; 7] = ["lint", "check", "convert", "stats", "info", "help", "--help"];
 
 const HELP: &str = "Phloem: a fast plain-text editor for biological sequence files
 
 Usage:
   phloem [FILES…]                     open files in the editor
   phloem convert IN OUT [--to FORMAT] [--width N]
-                                     convert between FASTA, PHYLIP, NEXUS and Clustal
-                                     (format from --to or OUT's extension; input may
-                                     also be FASTQ or GenBank)
+                                     convert among FASTA, FASTQ, PHYLIP, NEXUS, Clustal
+                                     and GenBank (format from --to or OUT's extension)
+      --split-blocks                 (NEXUS) save each interleaved block as a file in the
+                                     folder OUT, without sequences that have no data there
+      --keep-empty                   with --split-blocks, keep those sequences
+      --first-word                   shorten names to their first word
+      --remove-gaps                  (FASTA) write the sequences without gaps
+      --strict, --interleaved        (PHYLIP) 10-character names; blocks of columns
+      --quality N                    (FASTQ) placeholder Phred score, 40 by default
   phloem stats FILE [--alignment]     sequence statistics (or alignment statistics)
+  phloem lint FILES…                  report mistakes as FILE:LINE:COLUMN, with exit code 1
+                                     if there are errors
   phloem info FILE                    open and index FILE, and report how long it took
 ";
 
@@ -38,8 +48,8 @@ fn format_named(name: &str) -> Result<Format> {
             "phylip" => Some(Format::Phylip),
             _ => None,
         })
-        .filter(|f| Format::WRITABLE.contains(f))
-        .ok_or_else(|| anyhow!("cannot write format '{}' (use fasta, phylip, nexus or clustal)", name))
+        .filter(|f| convert::FORMATS.contains(f))
+        .ok_or_else(|| anyhow!("cannot write format '{}' (use fasta, fastq, phylip, nexus, clustal or genbank)", name))
 }
 
 /// Prints a report, ignoring a closed pipe (as when piped into `head`).
@@ -56,7 +66,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<()> {
         for a in args {
             if skip {
                 skip = false;
-            } else if a == "--to" || a == "--width" {
+            } else if ["--to", "--width", "--quality"].contains(&a.as_str()) {
                 skip = true;
             } else if !a.starts_with("--") {
                 v.push(a);
@@ -65,18 +75,72 @@ pub fn run(cmd: &str, args: &[String]) -> Result<()> {
         v
     };
     match cmd {
+        "lint" | "check" => {
+            if positional.is_empty() {
+                bail!("usage: phloem lint FILES…");
+            }
+            let mut errors = false;
+            for input in positional {
+                let (doc, format) = open(Path::new(input))?;
+                if !lint::can_check(format) {
+                    eprintln!("{}: linting is not available for {} files", input, format.name());
+                    continue;
+                }
+                let r = lint::check(&doc.to_vec(), format);
+                errors |= r.counts[0] > 0;
+                let mut text = String::new();
+                for p in &r.problems {
+                    let line = doc.line_of(p.start);
+                    let column = String::from_utf8_lossy(&doc.slice(doc.line_start(line), p.start)).chars().count() + 1;
+                    text += &format!("{}:{}:{}: {}: {}\n", input, line + 1, column, p.level.name(), p.message);
+                }
+                emit(&text);
+                eprintln!("{}: {}, {}", input, format.name(), r.summary());
+            }
+            if errors {
+                std::process::exit(1);
+            }
+        }
         "convert" => {
             let [input, output] = positional[..] else { bail!("usage: phloem convert IN OUT [--to FORMAT] [--width N]") };
             let out_path = Path::new(output);
+            let each = args.iter().any(|a| a == "--split-blocks");
             let to = match flag("--to") {
                 Some(f) => format_named(&f)?,
+                None if each => Format::Fasta,
                 None => format_named(out_path.extension().and_then(|e| e.to_str()).unwrap_or(""))?,
             };
-            let width = flag("--width").map(|w| w.parse()).transpose()?.unwrap_or(60);
             let (doc, from) = open(Path::new(input))?;
             let a = formats::parse(&doc.to_vec(), from).map_err(|e| anyhow!("{}: {}", input, e))?;
-            std::fs::write(out_path, formats::write(&a, to, width))?;
+            let given = |name: &str| args.iter().any(|a| a == name);
+            let mut o = convert::Options::for_source(from);
+            o.width = flag("--width").map(|w| w.parse()).transpose()?.unwrap_or(60);
+            o.quality = flag("--quality").map(|q| q.parse()).transpose()?.unwrap_or(o.quality);
+            if given("--first-word") {
+                o.names = Names::FirstWord;
+            }
+            o.remove_gaps = given("--remove-gaps");
+            o.strict = given("--strict");
+            o.interleaved = given("--interleaved");
+            if each {
+                if a.blocks.len() < 2 {
+                    bail!("{} is not a NEXUS matrix in interleaved blocks", input);
+                }
+                std::fs::create_dir_all(out_path)?;
+                let stem = Path::new(input).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let (files, notes) = convert::save_parts(out_path, &stem, to, convert::split(&a, from, to, &o, !given("--keep-empty")))?;
+                eprintln!("{} files saved in {}", files.len(), output);
+                for n in notes {
+                    eprintln!("  {}", n);
+                }
+                return Ok(());
+            }
+            let (bytes, notes) = convert::convert(&a, from, to, &o).map_err(|e| anyhow!("{}: {}", input, e))?;
+            std::fs::write(out_path, bytes)?;
             eprintln!("{} sequences, {} {} → {}", a.len(), from.name(), input, to.name());
+            for n in notes {
+                eprintln!("note: {}", n);
+            }
         }
         "stats" => {
             let [input] = positional[..] else { bail!("usage: phloem stats FILE [--alignment]") };

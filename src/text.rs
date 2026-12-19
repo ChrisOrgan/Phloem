@@ -14,6 +14,8 @@ use std::sync::Arc;
 use memchr::memchr_iter;
 use regex::bytes::Regex;
 
+use crate::encoding::Encoding;
+
 /// A checkpoint is kept for every `SPARSE`-th newline, and for any newline that ends
 /// a line longer than `GAP` bytes. So the newlines between two checkpoints all lie
 /// within `SPARSE * GAP` bytes of the first, which bounds every scan.
@@ -22,6 +24,8 @@ const GAP: usize = 64 << 10;
 const SPAN: usize = SPARSE * GAP + 1;
 /// Files at least this big are memory-mapped instead of read into memory.
 const MMAP_THRESHOLD: u64 = 32 << 20;
+/// Bytes of a memory-mapped file read to tell its encoding (smaller files: all).
+const DETECT: usize = 4 << 20;
 /// Size of the windows used by search and streaming operations.
 const WINDOW: usize = 8 << 20;
 /// Bytes handed to the progress counter at a time while indexing.
@@ -609,6 +613,11 @@ pub struct Document {
     saved_state: u64,
     /// Bumped on every change, so views can cache what they derive from the text.
     pub version: u64,
+    /// Used when saving; the text itself is always UTF-8.
+    pub encoding: Encoding,
+    saved_encoding: Encoding,
+    /// Some of the file was not valid in its encoding and is shown as '�'.
+    pub decode_errors: bool,
 }
 
 impl std::ops::Deref for Document {
@@ -628,12 +637,18 @@ impl Document {
     }
 
     fn from_text(text: Text) -> Self {
-        Document { text, undo: Vec::new(), redo: Vec::new(), next_id: 1, saved_state: 0, version: 0 }
+        Document { text, undo: Vec::new(), redo: Vec::new(), next_id: 1, saved_state: 0, version: 0, encoding: Encoding::UTF8, saved_encoding: Encoding::UTF8, decode_errors: false }
     }
 
     /// Opens a file: small files are read, large ones memory-mapped. `progress` counts
     /// up to twice the file size while the newline index is built.
     pub fn open(path: &Path, progress: Option<&AtomicUsize>) -> io::Result<Self> {
+        Document::open_as(path, None, Encoding::WINDOWS_1252, progress)
+    }
+
+    /// Opens a file in the given encoding, or detects it (text that is not Unicode is
+    /// then read as `fallback`).
+    pub fn open_as(path: &Path, encoding: Option<Encoding>, fallback: Encoding, progress: Option<&AtomicUsize>) -> io::Result<Self> {
         let mut f = File::open(path)?;
         let size = f.metadata()?.len();
         let data = if size >= MMAP_THRESHOLD {
@@ -645,8 +660,33 @@ impl Document {
             f.read_to_end(&mut v)?;
             Data::Owned(v)
         };
+        let raw: &[u8] = match &data {
+            Data::Map(m) => m,
+            Data::Owned(v) => v,
+        };
+        let encoding = encoding.unwrap_or_else(|| {
+            let n = if matches!(data, Data::Map(_)) { raw.len().min(DETECT) } else { raw.len() };
+            Encoding::detect(&raw[..n], fallback)
+        });
+        let mut bom = encoding.bom_len(raw);
+        let mut decode_errors = false;
+        let data = if encoding.is_utf8() {
+            data
+        } else {
+            let (v, bad) = encoding.decode(raw);
+            decode_errors = bad;
+            bom = 0; // left out by decode()
+            Data::Owned(v)
+        };
         let (store, max_line) = Store::from_data(data, progress);
-        Ok(Document::from_text(Text::new(store, max_line)))
+        let mut d = Document::from_text(Text::new(store, max_line));
+        if bom > 0 {
+            d.text.splice(0, bom, Vec::new());
+        }
+        d.encoding = encoding;
+        d.saved_encoding = encoding;
+        d.decode_errors = decode_errors;
+        Ok(d)
     }
 
     /// Writes the document to `path` through a temporary file, then reopens it so that
@@ -655,9 +695,19 @@ impl Document {
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let tmp = dir.join(format!(".{}.phloem-tmp", name));
+        // Convert first: if a character cannot be written, nothing is touched.
+        let encoded = if self.encoding.is_utf8() {
+            None
+        } else {
+            Some(self.encoding.encode(&self.text.to_vec()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?)
+        };
         {
             let mut w = BufWriter::with_capacity(1 << 20, File::create(&tmp)?);
-            self.text.write_to(&mut w)?;
+            w.write_all(self.encoding.bom_bytes())?;
+            match &encoded {
+                Some(b) => w.write_all(b)?,
+                None => self.text.write_to(&mut w)?,
+            }
             w.flush()?;
         }
         // A mapped file cannot be replaced on Windows while we still map it: drop the
@@ -667,16 +717,24 @@ impl Document {
         if must_reopen {
             self.text = Text::from_bytes(Vec::new());
         }
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        let renamed = std::fs::rename(&tmp, path);
         if must_reopen {
-            self.text = Document::open(path, None)?.text;
+            // If the file could not be replaced, go on from the temporary copy, which
+            // then holds the only copy of the edits and must stay.
+            let from = if renamed.is_ok() { path } else { &tmp };
+            self.text = Document::open_as(from, Some(self.encoding), self.encoding, None)?.text;
             self.undo.clear();
             self.redo.clear();
             self.version += 1;
+            if let Err(e) = renamed {
+                self.saved_state = u64::MAX;
+                return Err(io::Error::new(e.kind(), format!("{} (your edits are also in {})", e, tmp.display())));
+            }
+        } else if let Err(e) = renamed {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
+        self.decode_errors = false;
         self.mark_saved();
         Ok(())
     }
@@ -695,11 +753,12 @@ impl Document {
     }
 
     pub fn is_modified(&self) -> bool {
-        self.state() != self.saved_state
+        self.state() != self.saved_state || self.encoding != self.saved_encoding
     }
 
     pub fn mark_saved(&mut self) {
         self.saved_state = self.state();
+        self.saved_encoding = self.encoding;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1001,6 +1060,65 @@ mod tests {
         d.save(&path).unwrap();
         assert!(!d.is_modified());
         assert_eq!(std::fs::read(&path).unwrap(), b">a\nTTACGT\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn encodings_open_and_save() {
+        let dir = std::env::temp_dir().join(format!("phloem-enc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        let label = |d: &Document| d.encoding.label();
+
+        // Latin-1 in, edited, Latin-1 out.
+        std::fs::write(&path, b"caf\xE9\n").unwrap();
+        let mut d = Document::open(&path, None).unwrap();
+        assert_eq!((label(&d).as_str(), d.to_vec()), ("Windows-1252 (Latin-1)", "café\n".as_bytes().to_vec()));
+        d.insert(0, "µ".as_bytes());
+        d.save(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xB5caf\xE9\n");
+
+        // A character it lacks: the save fails and the file is untouched.
+        d.insert(0, "→".as_bytes());
+        assert!(d.save(&path).is_err());
+        assert!(d.is_modified());
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xB5caf\xE9\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        d.undo();
+        assert!(!d.is_modified());
+
+        // Converting alone counts as a change. The mark is written but not in the text.
+        d.encoding = Encoding::from_label("UTF-8 with BOM").unwrap();
+        assert!(d.is_modified());
+        d.save(&path).unwrap();
+        assert!(!d.is_modified());
+        assert_eq!(std::fs::read(&path).unwrap(), "\u{FEFF}µcafé\n".as_bytes());
+        let mut d = Document::open(&path, None).unwrap();
+        assert_eq!((label(&d).as_str(), d.to_vec()), ("UTF-8 with BOM", "µcafé\n".as_bytes().to_vec()));
+        d.encoding = Encoding::from_label("UTF-16 BE").unwrap();
+        d.save(&path).unwrap();
+        let d = Document::open(&path, None).unwrap();
+        assert_eq!((label(&d).as_str(), d.to_vec()), ("UTF-16 BE", "µcafé\n".as_bytes().to_vec()));
+
+        // Read on purpose as UTF-8, stray bytes are kept as they are.
+        std::fs::write(&path, b"a\xFFb").unwrap();
+        let mut d = Document::open_as(&path, Some(Encoding::UTF8), Encoding::UTF8, None).unwrap();
+        d.insert(0, b"x");
+        d.save(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"xa\xFFb");
+
+        // A memory-mapped file with a mark keeps exactly one after saving.
+        let mut big = b"\xEF\xBB\xBF".to_vec();
+        big.resize(MMAP_THRESHOLD as usize + 10, b'A');
+        std::fs::write(&path, &big).unwrap();
+        let mut d = Document::open(&path, None).unwrap();
+        assert_eq!((d.len(), d.byte_at(0)), (big.len() - 3, b'A'));
+        d.insert(0, b"C");
+        d.save(&path).unwrap();
+        assert_eq!((d.len(), d.byte_at(0)), (big.len() - 2, b'C'));
+        big.insert(3, b'C');
+        assert!(std::fs::read(&path).unwrap() == big);
+        drop(d);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

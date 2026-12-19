@@ -221,13 +221,13 @@ pub fn alignment_report(a: &Alignment, title: &str) -> String {
     };
     row(&mut out, "Sequences", thousands(a.len() as u64));
     row(&mut out, "Columns", thousands(ncol as u64));
-    row(&mut out, "Data type", st.nexus_name().to_string());
+    row(&mut out, "Data type", a.datatype.clone().unwrap_or_else(|| st.nexus_name().to_string()));
     row(&mut out, "Aligned (equal lengths)", if a.is_aligned() { "yes".into() } else { "no — shorter rows count as gaps".into() });
 
     let (mut gaps, mut missing, mut cells) = (0u64, 0u64, 0u64);
     let (mut constant, mut variable, mut informative, mut all_gap) = (0u64, 0u64, 0u64, 0u64);
     let mut counts = [0u64; 256];
-    let nuc = st != SeqType::Protein;
+    let nuc = st.is_nucleotide();
     for c in 0..ncol {
         let mut col = [0u32; 256];
         for s in &a.seqs {
@@ -238,9 +238,9 @@ pub fn alignment_report(a: &Alignment, title: &str) -> String {
             } else if is_missing(b) {
                 missing += 1;
             } else {
-                counts[b as usize] += 1;
+                counts[b.min(0x80) as usize] += 1;
                 // Ambiguous nucleotides do not count as states of their own.
-                if !nuc || matches!(b, b'A' | b'C' | b'G' | b'T' | b'U') {
+                if b < 0x80 && (!nuc || b.is_ascii_digit() || matches!(b, b'A' | b'C' | b'G' | b'T' | b'U')) {
                     col[if b == b'U' { b'T' } else { b } as usize] += 1;
                 }
             }
@@ -267,7 +267,8 @@ pub fn alignment_report(a: &Alignment, title: &str) -> String {
     let mut comp: Vec<(u8, u64)> = (0..=255u8).map(|b| (b, counts[b as usize])).filter(|x| x.1 > 0).collect();
     comp.sort_by(|x, y| y.1.cmp(&x.1));
     for (b, k) in comp {
-        let _ = writeln!(out, "  {}\t{}\t{:.2}%", b as char, thousands(k), pct(k, residues));
+        let label = if b >= 0x80 { "polymorphic".to_string() } else { (b as char).to_string() };
+        let _ = writeln!(out, "  {}\t{}\t{:.2}%", label, thousands(k), pct(k, residues));
     }
     let _ = writeln!(out, "\n#\tName\tLength (no gaps)\tGaps\tMissing");
     for (i, (n, s)) in a.names.iter().zip(&a.seqs).enumerate().take(MAX_ROWS) {
@@ -289,7 +290,7 @@ pub enum Distance {
 /// Pairwise distances with pairwise deletion of gaps, missing data and (for nucleotides)
 /// ambiguity codes. Returns the matrix and the number of sites compared per pair.
 pub fn distances(a: &Alignment, kind: Distance) -> (Vec<Vec<f64>>, Vec<Vec<usize>>) {
-    let nuc = a.seq_type() != SeqType::Protein;
+    let nuc = a.seq_type().is_nucleotide();
     let norm = |b: u8| -> Option<u8> {
         let b = b.to_ascii_uppercase();
         if nuc {
@@ -298,7 +299,7 @@ pub fn distances(a: &Alignment, kind: Distance) -> (Vec<Vec<f64>>, Vec<Vec<usize
                 b'T' | b'U' => Some(b'T'),
                 _ => None,
             }
-        } else if b.is_ascii_alphabetic() && !matches!(b, b'X' | b'B' | b'Z' | b'J') {
+        } else if b.is_ascii_digit() || (b.is_ascii_alphabetic() && !matches!(b, b'X' | b'B' | b'Z' | b'J')) {
             Some(b)
         } else {
             None
@@ -348,7 +349,7 @@ pub fn distances(a: &Alignment, kind: Distance) -> (Vec<Vec<f64>>, Vec<Vec<usize
 /// A distance matrix as a square PHYLIP-style table (readable by most tree programs).
 pub fn distance_report(a: &Alignment, kind: Distance) -> String {
     let (d, _) = distances(a, kind);
-    let nuc = a.seq_type() != SeqType::Protein;
+    let nuc = a.seq_type().is_nucleotide();
     let label = match (kind, nuc) {
         (Distance::P, _) => "p-distance",
         (Distance::Corrected, true) => "Jukes–Cantor distance",

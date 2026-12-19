@@ -210,6 +210,136 @@ pub fn rewrap_fasta(text: &[u8], width: usize) -> Vec<u8> {
 
 // ---- Alignment operations -------------------------------------------------------
 
+/// Missing and gap cells of one sequence. Cells past its end count as gaps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Absent {
+    pub missing: usize,
+    pub gaps: usize,
+}
+
+/// Tells which cells of `a` are missing data. '?' is always missing; N only in
+/// nucleotide data (in proteins it is asparagine, in morphology a state) and X only in
+/// nucleotide or protein data.
+fn missing_test(a: &Alignment) -> impl Fn(u8) -> bool {
+    let t = a.seq_type();
+    let declared = a.datatype.as_deref().unwrap_or("").to_ascii_uppercase();
+    let nuc = t.is_nucleotide() || ["DNA", "RNA", "NUCLEOTIDE"].iter().any(|d| declared.contains(d));
+    move |b: u8| match b {
+        b'?' => true,
+        b'N' | b'n' => nuc,
+        b'X' | b'x' => nuc || t == SeqType::Protein,
+        _ => false,
+    }
+}
+
+/// Counts missing and gap cells per sequence.
+pub fn absent(a: &Alignment) -> Vec<Absent> {
+    let ncol = a.ncol();
+    let missing = missing_test(a);
+    a.seqs
+        .iter()
+        .map(|s| Absent {
+            missing: s.iter().filter(|&&b| missing(b)).count(),
+            gaps: s.iter().filter(|&&b| is_gap(b)).count() + ncol - s.len(),
+        })
+        .collect()
+}
+
+/// What to sort sequences by. Sequences without a value (no nucleotides for GC, no
+/// shared sites for similarity, gap or missing at the column) always go last.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SortBy {
+    /// Ignores case and orders numbers by value (taxon2 before taxon10).
+    Name,
+    /// Cells that are neither gap nor missing.
+    Data,
+    Gaps,
+    Gc,
+    /// Share of identical cells with this row, over cells where both have data.
+    Similarity(usize),
+    /// State or residue at this column.
+    Column(usize),
+}
+
+/// Compares names ignoring case, with runs of digits compared as numbers.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (a.as_str(), b.as_str());
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    loop {
+        let (dx, dy) = (digits(x), digits(y));
+        let o = if dx > 0 && dy > 0 {
+            let (p, q) = (x[..dx].trim_start_matches('0'), y[..dy].trim_start_matches('0'));
+            (x, y) = (&x[dx..], &y[dy..]);
+            p.len().cmp(&q.len()).then_with(|| p.cmp(q))
+        } else {
+            let (mut cx, mut cy) = (x.chars(), y.chars());
+            let (p, q) = (cx.next(), cy.next());
+            (x, y) = (cx.as_str(), cy.as_str());
+            if p.is_none() && q.is_none() {
+                return Ordering::Equal;
+            }
+            p.cmp(&q)
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+}
+
+/// Row order for a sort; ties keep their present order.
+fn sort_order(a: &Alignment, by: SortBy, descending: bool) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..a.len()).collect();
+    if by == SortBy::Name {
+        idx.sort_by(|&x, &y| {
+            let o = natural_cmp(&a.names[x], &a.names[y]);
+            if descending { o.reverse() } else { o }
+        });
+        return idx;
+    }
+    let ab = absent(a);
+    let ncol = a.ncol();
+    let missing = missing_test(a);
+    let has_data = |b: u8| !is_gap(b) && !missing(b);
+    let keys: Vec<Option<f64>> = (0..a.len())
+        .map(|r| {
+            let s = &a.seqs[r];
+            match by {
+                SortBy::Name => None,
+                SortBy::Data => Some((ncol - ab[r].missing - ab[r].gaps) as f64),
+                SortBy::Gaps => Some(ab[r].gaps as f64),
+                SortBy::Gc => {
+                    let count = |set: &[u8]| s.iter().filter(|b| set.contains(&b.to_ascii_uppercase())).count();
+                    let (gc, at) = (count(b"GCS"), count(b"ATUW"));
+                    (gc + at > 0).then(|| gc as f64 / (gc + at) as f64)
+                }
+                SortBy::Similarity(q) => {
+                    if r == q {
+                        return Some(f64::INFINITY);
+                    }
+                    let pairs = a.seqs.get(q)?.iter().zip(s).filter(|(&x, &y)| has_data(x) && has_data(y));
+                    let (same, n) = pairs.fold((0usize, 0usize), |(k, n), (x, y)| (k + x.eq_ignore_ascii_case(y) as usize, n + 1));
+                    (n > 0).then(|| same as f64 / n as f64)
+                }
+                SortBy::Column(c) => {
+                    let b = *s.get(c).filter(|&&b| has_data(b))?;
+                    // A polymorphic set such as (1 2) sorts just after its first state.
+                    let t = a.cell_text(b);
+                    let first = t.bytes().find(u8::is_ascii_alphanumeric)?;
+                    Some(first.to_ascii_uppercase() as f64 + if t.len() > 1 { 0.5 } else { 0.0 })
+                }
+            }
+        })
+        .collect();
+    idx.sort_by(|&x, &y| match (keys[x], keys[y]) {
+        (Some(p), Some(q)) if descending => q.total_cmp(&p),
+        (Some(p), Some(q)) => p.total_cmp(&q),
+        (p, q) => p.is_none().cmp(&q.is_none()),
+    });
+    idx
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AlnOp {
     /// Removes columns with no residues.
@@ -220,7 +350,11 @@ pub enum AlnOp {
     KeepCodonPosition(u8),
     /// Removes codon position 3.
     RemoveThirdPositions,
-    SortByName,
+    /// Sorts the sequences; `true` for descending.
+    Sort(SortBy, bool),
+    ReverseOrder,
+    /// Moves rows first..=last to the top.
+    MoveToTop(usize, usize),
     RemoveDuplicates,
     PadWithGaps,
     /// Replaces whitespace and punctuation in names with underscores.
@@ -234,7 +368,21 @@ impl AlnOp {
             AlnOp::RemoveGappyColumns(f) => format!("Remove columns with > {:.0}% gaps", f * 100.0),
             AlnOp::KeepCodonPosition(p) => format!("Keep codon position {}", p),
             AlnOp::RemoveThirdPositions => "Remove third codon positions".into(),
-            AlnOp::SortByName => "Sort sequences by name".into(),
+            AlnOp::Sort(by, descending) => match (by, descending) {
+                (SortBy::Name, false) => "Name, A to Z".into(),
+                (SortBy::Name, true) => "Name, Z to A".into(),
+                (SortBy::Data, true) => "Most complete first".into(),
+                (SortBy::Data, false) => "Least complete first".into(),
+                (SortBy::Gaps, false) => "Fewest gaps first".into(),
+                (SortBy::Gaps, true) => "Most gaps first".into(),
+                (SortBy::Gc, false) => "GC content, low to high".into(),
+                (SortBy::Gc, true) => "GC content, high to low".into(),
+                (SortBy::Similarity(_), _) => "Similarity to the current sequence".into(),
+                (SortBy::Column(c), false) => format!("State at column {}", c + 1),
+                (SortBy::Column(c), true) => format!("State at column {}, descending", c + 1),
+            },
+            AlnOp::ReverseOrder => "Reverse the order".into(),
+            AlnOp::MoveToTop(..) => "Selected sequences to the top".into(),
             AlnOp::RemoveDuplicates => "Remove duplicate sequences".into(),
             AlnOp::PadWithGaps => "Pad sequences to equal length".into(),
             AlnOp::SanitizeNames => "Make names safe for PHYLIP / Newick".into(),
@@ -254,24 +402,27 @@ impl AlnOp {
                 keep_columns_idx(a, |i| i % 3 == p)
             }
             AlnOp::RemoveThirdPositions => keep_columns_idx(a, |i| i % 3 != 2),
-            AlnOp::SortByName => {
-                let mut idx: Vec<usize> = (0..a.len()).collect();
-                idx.sort_by(|&x, &y| a.names[x].to_lowercase().cmp(&a.names[y].to_lowercase()));
-                a.names = idx.iter().map(|&i| a.names[i].clone()).collect();
-                a.seqs = idx.iter().map(|&i| a.seqs[i].clone()).collect();
-                format!("Sorted {} sequences", a.len())
+            AlnOp::Sort(by, descending) => {
+                let idx = sort_order(a, by, descending);
+                a.select_rows(&idx);
+                format!("sorted {} sequences", a.len())
+            }
+            AlnOp::ReverseOrder => {
+                let idx: Vec<usize> = (0..a.len()).rev().collect();
+                a.select_rows(&idx);
+                format!("reordered {} sequences", a.len())
+            }
+            AlnOp::MoveToTop(first, last) => {
+                let (top, rest): (Vec<usize>, Vec<usize>) = (0..a.len()).partition(|r| (first..=last).contains(r));
+                let n = top.len();
+                a.select_rows(&[top, rest].concat());
+                format!("moved {} sequences", n)
             }
             AlnOp::RemoveDuplicates => {
                 let mut seen = std::collections::HashSet::new();
                 let before = a.len();
-                let (names, seqs): (Vec<_>, Vec<_>) = a
-                    .names
-                    .drain(..)
-                    .zip(a.seqs.drain(..))
-                    .filter(|(_, s)| seen.insert(s.to_ascii_uppercase()))
-                    .unzip();
-                a.names = names;
-                a.seqs = seqs;
+                let keep: Vec<usize> = (0..before).filter(|&r| seen.insert(a.seqs[r].to_ascii_uppercase())).collect();
+                a.select_rows(&keep);
                 format!("Removed {} duplicate sequences", before - a.len())
             }
             AlnOp::PadWithGaps => {
@@ -305,6 +456,11 @@ fn keep_columns(a: &mut Alignment, keep: impl Fn(&[u8]) -> bool) -> String {
 fn keep_columns_idx(a: &mut Alignment, keep: impl Fn(usize) -> bool) -> String {
     let before = a.ncol();
     a.pad();
+    let mut i = 0;
+    a.labels.retain(|_| {
+        i += 1;
+        keep(i - 1)
+    });
     for s in &mut a.seqs {
         let mut i = 0;
         s.retain(|_| {
@@ -319,12 +475,15 @@ fn keep_columns_idx(a: &mut Alignment, keep: impl Fn(usize) -> bool) -> String {
 /// Majority-rule consensus. With `iupac`, nucleotide ties become ambiguity codes.
 /// Columns where gaps are the majority give '-'.
 pub fn consensus(a: &Alignment, iupac: bool) -> Vec<u8> {
-    let nuc = a.seq_type() != SeqType::Protein;
+    let nuc = a.seq_type().is_nucleotide();
     (0..a.ncol())
         .map(|i| {
             let mut counts = [0usize; 256];
             for s in &a.seqs {
-                counts[s.get(i).copied().unwrap_or(b'-').to_ascii_uppercase() as usize] += 1;
+                let b = s.get(i).copied().unwrap_or(b'-');
+                if b < formats::SET_BASE {
+                    counts[b.to_ascii_uppercase() as usize] += 1;
+                }
             }
             let gaps = counts[b'-' as usize] + counts[b'.' as usize];
             counts[b'-' as usize] = 0;
@@ -404,9 +563,52 @@ mod tests {
         AlnOp::KeepCodonPosition(1).apply(&mut x);
         assert_eq!(x.seqs[0], b"AG");
         let mut x = a.clone();
-        AlnOp::SortByName.apply(&mut x);
+        AlnOp::Sort(SortBy::Name, false).apply(&mut x);
         assert_eq!(x.names, vec!["a", "b", "c"]);
         assert_eq!(consensus(&a, true), b"A-CKTA");
         assert_eq!(consensus(&a, false), b"A-CNTA");
+    }
+
+    #[test]
+    fn absent_depends_on_data_type() {
+        let one = |s: &[u8]| {
+            let mut a = Alignment::default();
+            a.push("x", s.to_vec());
+            absent(&a)[0]
+        };
+        assert_eq!(one(b"ACGTACGTACGTN?-A"), Absent { missing: 2, gaps: 1 });
+        // N is asparagine in a protein.
+        assert_eq!(one(b"MKVLWNNXX?-"), Absent { missing: 3, gaps: 1 });
+        let mut a = Alignment::default();
+        a.push("long", b"ACGT".to_vec());
+        a.push("short", b"AC".to_vec());
+        assert_eq!(absent(&a)[1], Absent { missing: 0, gaps: 2 });
+    }
+
+    #[test]
+    fn sorting() {
+        let mut a = Alignment::default();
+        a.push("t10", b"ACGT".to_vec());
+        a.push("T2", b"AC??".to_vec());
+        a.push("t1", b"????".to_vec());
+        a.push("t3", b"GCGG".to_vec());
+        let order = |op: AlnOp| {
+            let mut x = a.clone();
+            op.apply(&mut x);
+            x.names.join(" ")
+        };
+        assert_eq!(order(AlnOp::Sort(SortBy::Name, false)), "t1 T2 t3 t10");
+        assert_eq!(order(AlnOp::Sort(SortBy::Name, true)), "t10 t3 T2 t1");
+        assert_eq!(order(AlnOp::Sort(SortBy::Data, true)), "t10 t3 T2 t1");
+        assert_eq!(order(AlnOp::Sort(SortBy::Data, false)), "t1 T2 t10 t3");
+        // No nucleotides: last either way.
+        assert_eq!(order(AlnOp::Sort(SortBy::Gc, true)), "t3 t10 T2 t1");
+        assert_eq!(order(AlnOp::Sort(SortBy::Gc, false)), "t10 T2 t3 t1");
+        // T2 matches t10 at both shared sites, t3 at 2 of 4.
+        assert_eq!(order(AlnOp::Sort(SortBy::Similarity(0), true)), "t10 T2 t3 t1");
+        assert_eq!(order(AlnOp::Sort(SortBy::Similarity(3), true)), "t3 t10 T2 t1");
+        assert_eq!(order(AlnOp::Sort(SortBy::Column(0), true)), "t3 t10 T2 t1");
+        assert_eq!(order(AlnOp::ReverseOrder), "t3 t1 T2 t10");
+        assert_eq!(order(AlnOp::MoveToTop(2, 3)), "t1 t3 t10 T2");
     }
 }

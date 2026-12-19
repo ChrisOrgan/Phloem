@@ -1,1 +1,5 @@
 /target
+/dist
+*.phloem.bak
+CLAUDE.md
+exports/canopy.iconset/
