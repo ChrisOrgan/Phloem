@@ -5,7 +5,8 @@ To use another version, install it or choose its file in Settings.
 
 ## Windows
 
-The files in the project and in the Windows package are for 64-bit Windows 10 and later.
+The files in the project and in the Windows packages are for 64-bit Windows 10 and later. The package
+for Windows on ARM has the same x64 files, which Windows 11 runs by emulation.
 
 | Folder | Program | License | Files from |
 |---|---|---|---|

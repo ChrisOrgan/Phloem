@@ -27,6 +27,9 @@ jobs:
           - name: Windows (x64)
             os: windows-latest
             system: windows-x64
+          - name: Windows (ARM64)
+            os: windows-11-arm
+            system: windows-arm64
           # The oldest Linux and macOS offered: the packages need at least the version they are built on.
           - name: Linux (x64)
             os: ubuntu-22.04
@@ -62,6 +65,17 @@ jobs:
       if: runner.os == 'macOS'
       run: brew install autoconf automake pkgconf argtable glib libomp
 
+    # The version and checksum are fixed, so a changed download stops the build.
+    - name: Install Inno Setup
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $exe = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+        Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe -OutFile $exe
+        if ((Get-FileHash $exe).Hash -ne '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732') { throw 'Inno Setup has the wrong checksum' }
+        $p = Start-Process $exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /ALLUSERS' -Wait -PassThru
+        if ($p.ExitCode) { throw "Installing Inno Setup failed with code $($p.ExitCode)" }
+
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
 
@@ -95,6 +109,7 @@ jobs:
         name: ${{ matrix.system }}
         path: |
           dist/Phloem-*.zip
+          dist/Phloem-*-setup.exe
           dist/Phloem-*.tar.gz
         if-no-files-found: error
         compression-level: 0

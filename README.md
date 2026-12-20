@@ -71,8 +71,11 @@ computer.
 
 ## Install and run
 
-**Windows:** unzip the package and open `phloem.exe`. Keep the `programs` folder beside it:
-it holds Clustal Omega, PRANK and DecentTree.
+**Windows** (10 or later; 11 on ARM): run the installer, `Phloem-…-setup.exe`, which needs no
+administrator password. Or unzip the package and open `phloem.exe`, keeping the `programs`
+folder beside it: it holds Clustal Omega, PRANK and DecentTree. Choose `x64` for most computers
+and `arm64` for those with an ARM processor, such as Snapdragon. Windows does not know the
+publisher, so it may warn you: if you trust this download, choose More info, then Run anyway.
 
 **macOS** (Apple silicon, macOS 15 or later): unzip the package and move Phloem to
 Applications. Apple does not know the app, so macOS blocks it and the programs inside it. If
@@ -95,7 +98,8 @@ cargo test                                           # run the tests
 
 Built from source on macOS or Linux, Phloem looks for the alignment and tree programs on the
 PATH. To make a package that includes them, in `dist`, use `package.sh`, or `package.ps1` on
-Windows. Pushing a tag such as `v1.0.0` makes all three packages on GitHub, in a draft release.
+Windows, which also makes the installer if Inno Setup 6 is installed. Pushing a tag such as
+`v1.0.0` makes the packages for all systems on GitHub, in a draft release.
 
 ## Command line
 
