@@ -8,8 +8,9 @@ use std::sync::Arc;
 use egui::{Context, DragValue, RichText, Ui};
 
 use super::{Job, JobOut, PhloemApp, Tab, View};
-use crate::seq::alphabet::SeqType;
-use crate::programs::{self, Aligner, Bootstrap, Locations, Method, Model, Program, Tool, TreeOptions, WSL};
+use crate::seq::alphabet::{genetic_code, SeqType, GENETIC_CODES};
+use crate::seq::edit;
+use crate::programs::{self, Aligner, Bootstrap, Coding, Locations, Method, Model, Program, Tool, TreeOptions, WSL};
 use crate::seq::formats::{self, Alignment, Format};
 
 /// What the windows hold. The choices are kept while Phloem is open.
@@ -20,6 +21,9 @@ pub struct Programs {
     iterations: u32,
     full: bool,
     codons: bool,
+    /// Align DNA by its protein with Clustal Omega, and where codons start.
+    by_protein: bool,
+    start: Option<usize>,
     keep_insertions: bool,
     once: bool,
     new_tab: bool,
@@ -45,6 +49,8 @@ impl Default for Programs {
             iterations: 0,
             full: false,
             codons: false,
+            by_protein: false,
+            start: None,
             keep_insertions: true,
             once: false,
             new_tab: false,
@@ -70,6 +76,7 @@ pub struct Aligned {
     block: Option<usize>,
     pub result: Alignment,
     new_tab: bool,
+    by_protein: bool,
     title: String,
     program: &'static str,
     notes: Vec<String>,
@@ -130,11 +137,11 @@ impl Programs {
     }
 }
 
-/// A warning when a NEXUS file gives column numbers that a change of width makes wrong.
-pub fn columns_note(t: &Tab, old: usize, new: usize) -> Option<String> {
-    let sets = regex::bytes::Regex::new(r"(?i)\b(charset|exset|typeset|ctype|charstatelabels|charpartition)\b").unwrap();
+/// A remark when a NEXUS file gives column numbers that a new alignment moved.
+fn columns_note(t: &Tab, old: usize, new: usize) -> Option<String> {
+    let sets = regex::bytes::Regex::new(r"(?i)\b(charset|exset|typeset|wtset|ctype|codonposset|charpartition)\b").unwrap();
     (t.format == Format::Nexus && old != new && t.doc.find_forward(&sets, 0).is_some())
-        .then(|| format!("The number of columns changed from {} to {}. Character sets and other commands in this NEXUS file that give column numbers were not changed, so check them.", old, new))
+        .then(|| format!("The number of columns changed from {} to {}. Character sets and other column numbers in this file were moved along with the residues. Check where they start and end: a new alignment can shift that.", old, new))
 }
 
 impl PhloemApp {
@@ -200,6 +207,29 @@ impl PhloemApp {
                     ui.checkbox(&mut p.once, "One round only (faster)");
                     ui.label(RichText::new("PRANK is slow with many or long sequences: from minutes to hours.").weak().small());
                 } else {
+                    if nuc {
+                        ui.checkbox(&mut p.by_protein, "Align by protein").on_hover_text("For protein-coding DNA: the translations are aligned, and their gaps are put into the DNA as whole codons");
+                    }
+                    if nuc && p.by_protein {
+                        let code = &mut self.settings.genetic_code;
+                        egui::Grid::new("by protein").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+                            ui.label("Genetic code");
+                            egui::ComboBox::from_id_salt("code").selected_text(format!("{}. {}", code, genetic_code(*code).name)).width(260.0).show_ui(ui, |ui| {
+                                for c in GENETIC_CODES {
+                                    ui.selectable_value(code, c.id, format!("{}. {}", c.id, c.name));
+                                }
+                            });
+                            ui.end_row();
+                            ui.label("First codon");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut p.start, None, "Best for each").on_hover_text("Where the sequence has the fewest stop codons");
+                                for (i, s) in ["1st base", "2nd", "3rd"].iter().enumerate() {
+                                    ui.radio_value(&mut p.start, Some(i), *s);
+                                }
+                            });
+                            ui.end_row();
+                        });
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Rounds of refinement");
                         ui.add(DragValue::new(&mut p.iterations).range(0..=10));
@@ -348,24 +378,40 @@ impl PhloemApp {
         let how = if p.prank {
             Aligner::Prank { codons: p.codons && kind.is_nucleotide(), keep_insertions: p.keep_insertions, once: p.once }
         } else {
-            Aligner::ClustalOmega { iterations: p.iterations, full: p.full }
+            Aligner::ClustalOmega {
+                iterations: p.iterations,
+                full: p.full,
+                protein: (p.by_protein && kind.is_nucleotide()).then_some(Coding { code: self.settings.genetic_code, start: p.start }),
+            }
         };
         let name = how.tool().name();
         let new_tab = p.new_tab || p.selected;
         let title = format!("{}_{}.fasta", stem, if p.prank { "prank" } else { "clustalo" });
         self.spawn_program(format!("{}: aligning {} sequences", name, a.len()), move |stop| match programs::align(&a, kind, &program, how, stop) {
-            Ok((result, notes)) => JobOut::Aligned(Box::new(Aligned { tab, from: a, block, result, new_tab, title, program: name, notes })),
+            Ok((result, notes)) => JobOut::Aligned(Box::new(Aligned { tab, from: a, block, result, new_tab, by_protein: matches!(how, Aligner::ClustalOmega { protein: Some(_), .. }), title, program: name, notes })),
             Err(e) => JobOut::Saved { title: "The sequences were not aligned".into(), notes: vec![e] },
         });
     }
 
     fn run_tree(&mut self, program: Program) {
-        let Some((a, stem)) = self.program_input() else { return };
+        let Some((mut a, stem)) = self.program_input() else { return };
         let v = self.tabs[self.active].aln.as_ref().unwrap();
         let kind = v.seq_type;
         let p = &self.programs;
         // The row among the sequences used.
-        let outgroup = p.outgroup.and_then(|r| if p.selected { v.selected_rows().iter().position(|&x| x == r) } else { Some(r) });
+        let mut outgroup = p.outgroup.and_then(|r| if p.selected { v.selected_rows().iter().position(|&x| x == r) } else { Some(r) });
+        // What is excluded is left out.
+        let rows: Vec<usize> = (0..a.len()).filter(|&r| !a.row(r).excluded).collect();
+        let cols: Vec<_> = (0..a.ncol()).filter(|&c| !a.excluded(c)).map(Some).collect();
+        let left_out = (a.len() - rows.len(), a.ncol() - cols.len());
+        if left_out.0 > 0 {
+            outgroup = outgroup.and_then(|o| rows.iter().position(|&r| r == o));
+            a.select_rows(&rows);
+        }
+        if left_out.1 > 0 {
+            edit::arrange(&mut a, &cols, b'-');
+        }
+        let excluded = (left_out != (0, 0)).then(|| format!("Left out because they are excluded: {} sequences, {} columns.", left_out.0, left_out.1));
         let o = TreeOptions { method: p.method, model: match kind {
             SeqType::Standard => Model::Difference,
             _ if kind.is_nucleotide() => p.dna,
@@ -379,7 +425,10 @@ impl PhloemApp {
         let title = format!("{}_{}{}.nwk", stem, p.method.short(), what);
         let label = if o.bootstrap.is_some() { format!("DecentTree: {} bootstrap replicates", total) } else { format!("DecentTree: tree of {} sequences", a.len()) };
         self.spawn_counted(label, total, move |stop, done| match programs::distance_tree(&a, kind, &program, &o, stop, done) {
-            Ok((t, notes)) => JobOut::Tree { title, newick: t.to_newick(), notes },
+            Ok((t, mut notes)) => {
+                notes.extend(excluded);
+                JobOut::Tree { title, newick: t.to_newick(), notes }
+            }
             Err(e) => JobOut::Saved { title: "No tree was made".into(), notes: vec![e] },
         });
     }
@@ -396,11 +445,21 @@ impl PhloemApp {
             if let Some(t) = same {
                 let old = r.from.ncol();
                 let v = t.aln.as_mut().unwrap();
-                // Labels of columns would be at the wrong ones.
+                // What is known of the columns goes to where their residues are now.
+                let order = edit::follow(&v.aln, &r.result.seqs);
+                let codons = &r.result.labels;
+                let by_protein = codons.iter().any(|l| (1..=3).contains(&l.codon)) && codons.len() == width && r.by_protein;
                 v.edit_all(|a| {
-                    a.seqs = r.result.seqs;
-                    a.labels.clear();
+                    let coding = a.labels.iter().any(|l| (1..=3).contains(&l.codon));
+                    edit::moved_columns(a, r.result.seqs, &order);
+                    if coding && by_protein {
+                        a.labels.resize(width, Default::default());
+                        a.labels.iter_mut().zip(codons).for_each(|(l, c)| l.codon = c.codon);
+                    }
                 });
+                if by_protein {
+                    v.look.frame = codons.iter().position(|l| l.codon == 1).unwrap_or(0);
+                }
                 v.goto((v.cursor.0, 0));
                 if t.view != View::Alignment {
                     t.sync_to_text();

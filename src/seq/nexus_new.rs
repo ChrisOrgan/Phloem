@@ -650,7 +650,7 @@ impl Spec {
             }
             for (c, l) in b.labels.iter().take(width).enumerate().filter(|x| *x.1 != Label::default()) {
                 named.resize(start + c + 1, Label::default());
-                named[start + c] = Label { name: l.name.clone(), states: if b.kind == SeqType::Standard { l.states.clone() } else { Vec::new() } };
+                named[start + c] = Label { name: l.name.clone(), states: if b.kind == SeqType::Standard { l.states.clone() } else { Vec::new() }, ..Default::default() };
             }
             if b.labels.iter().skip(width).any(|l| *l != Label::default()) {
                 notes.push(format!("{}: there are labels past the last character, {}. They are left out.", b.name, width));
@@ -1048,7 +1048,7 @@ mod tests {
     }
 
     fn label(name: &str, states: &[&str]) -> Label {
-        Label { name: name.into(), states: states.iter().map(|s| s.to_string()).collect() }
+        Label { name: name.into(), states: states.iter().map(|s| s.to_string()).collect(), ..Default::default() }
     }
 
     #[test]

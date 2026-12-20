@@ -19,7 +19,8 @@ and the known limitations.
 ### Edit text
 
 - Tabs, undo and redo, go to line, recent files, printing
-- Find and replace with plain text, regular expressions or IUPAC motifs on both strands
+- Find and replace with plain text, regular expressions or IUPAC motifs on both strands,
+  in one file, all open files or a whole folder
 - Sort, reverse, trim, join and move lines; remove duplicate or empty ones
 - Change case, including snake_case, kebab-case, camelCase and PascalCase
 - Select and edit columns of text (Alt + drag)
@@ -33,6 +34,9 @@ and the known limitations.
 - Drag names to reorder sequences, or sort them by name, completeness, gaps, GC or similarity
 - Rename one sequence or many at once: case, find and replace, text before or after
 - Remove sequences with too much missing data, columns of gaps, or codon positions
+- Trim ragged ends and poorly aligned regions, with a preview
+- Color by codon position or amino acid, show the translation, or show only differences
+- Find the reading frame, and find and turn around reversed sequences
 - Reverse complement, translate, and change between DNA and RNA
 - Work on one block at a time in interleaved NEXUS files
 
@@ -40,13 +44,16 @@ and the known limitations.
 
 - Build a new NEXUS file: type into an empty matrix, or import, paste and combine data sets
 - Label characters and their states by double-clicking a column
+- Insert, move, duplicate and recode characters; character sets and codon positions follow
+- List all characters to sort, order, weight or exclude them
+- Fill, find and change cells, write notes on them, and add or merge taxa
 - Add, edit or delete sections such as SETS, ASSUMPTIONS, TREES, MRBAYES and PAUP
 - Color the states of discrete characters, with polymorphic cells marked
 - Start from a blank matrix: File › Open example › morphology_template.nex
 
 ### Analyze
 
-- Align sequences with Clustal Omega or PRANK
+- Align sequences with Clustal Omega or PRANK, or DNA by its protein
 - Make neighbor-joining trees with DecentTree, with bootstrap support
 - View trees as a phylogram, cladogram or unrooted tree; reroot them and export SVG or Newick
 - Search NCBI with BLAST and add the matches to the alignment
@@ -157,7 +164,7 @@ Please also cite the programs and methods you used. Help › References has the 
 - **LogDet:** Lockhart PJ, Steel MA, Hendy MD, Penny D (1994) Recovering evolutionary trees under a more realistic model of sequence evolution. Molecular Biology and Evolution 11: 605–612. <https://doi.org/10.1093/oxfordjournals.molbev.a040136>
 - **Gamma rates across sites:** Jin L, Nei M (1990) Limitations of the evolutionary parsimony method of phylogenetic analysis. Molecular Biology and Evolution 7: 82–102. <https://doi.org/10.1093/oxfordjournals.molbev.a040588>
 - **Kimura's distance for proteins:** Kimura M (1983) The Neutral Theory of Molecular Evolution. Cambridge University Press. <https://doi.org/10.1017/CBO9780511623486>
-- **Poisson correction for proteins (Alignment › Distance matrix):** Zuckerkandl E, Pauling L (1965) Evolutionary divergence and convergence in proteins. In: Bryson V, Vogel HJ (eds.) Evolving Genes and Proteins, pp. 97–166. Academic Press. <https://doi.org/10.1016/B978-1-4832-2734-4.50017-6>
+- **Poisson correction for proteins (Matrix › Distance matrix):** Zuckerkandl E, Pauling L (1965) Evolutionary divergence and convergence in proteins. In: Bryson V, Vogel HJ (eds.) Evolving Genes and Proteins, pp. 97–166. Academic Press. <https://doi.org/10.1016/B978-1-4832-2734-4.50017-6>
 
 ### Sequences, colors and files
 

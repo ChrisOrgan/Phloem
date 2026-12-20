@@ -262,6 +262,8 @@ pub enum Aligner {
         iterations: u32,
         /// Compare every pair for the guide tree (slow with many sequences).
         full: bool,
+        /// Align DNA by the protein it codes for.
+        protein: Option<Coding>,
     },
     Prank {
         codons: bool,
@@ -270,6 +272,62 @@ pub enum Aligner {
         /// One round instead of five.
         once: bool,
     },
+}
+
+/// How to translate sequences.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Coding {
+    /// Number of the genetic code.
+    pub code: u8,
+    /// The base each sequence's first codon starts at (0 to 2). None: where each has the
+    /// fewest stop codons.
+    pub start: Option<usize>,
+}
+
+/// Where the first codon of each sequence starts: where it has the fewest stop codons,
+/// and among those, where its protein has the most in common with the others.
+fn starts(rows: &[Vec<u8>], c: Coding) -> Vec<usize> {
+    if let Some(s) = c.start {
+        return rows.iter().map(|r| s.min(r.len())).collect();
+    }
+    let code = genetic_code(c.code);
+    let words = |p: &[u8]| p.windows(3).map(|w| [w[0], w[1], w[2]]).collect::<std::collections::HashSet<_>>();
+    let mut count: std::collections::HashMap<[u8; 3], usize> = Default::default();
+    let possible: Vec<Vec<_>> = rows
+        .iter()
+        .map(|r| {
+            let p = [0, 1, 2].map(|f| code.translate(r, f));
+            let least = p.iter().filter(|p| !p.is_empty()).map(|p| inner_stops(p)).min();
+            (0..3).filter(|&f| !p[f].is_empty() && Some(inner_stops(&p[f])) == least).map(|f| (f, words(&p[f]))).collect()
+        })
+        .collect();
+    possible.iter().flatten().flat_map(|x| &x.1).for_each(|w| *count.entry(*w).or_insert(0) += 1);
+    let best = |p: &Vec<(usize, std::collections::HashSet<[u8; 3]>)>| p.iter().max_by_key(|(f, w)| (w.iter().map(|w| count[w] - 1).sum::<usize>(), std::cmp::Reverse(*f))).map_or(0, |x| x.0);
+    possible.iter().map(best).collect()
+}
+
+/// Stop codons before the last one.
+fn inner_stops(p: &[u8]) -> usize {
+    p.iter().rev().skip(1).filter(|&&b| b == b'*').count()
+}
+
+/// Turns aligned proteins back into places for bases (`N`) and gaps, given how many bases
+/// come before and after the codons of each. Those go next to the codons, in gaps or in
+/// new columns at the ends. Gives the column the first codon starts at too.
+fn bases_of(proteins: &[Vec<u8>], around: &[(usize, usize)]) -> (Vec<Vec<u8>>, usize) {
+    let mut rows: Vec<Vec<u8>> = proteins.iter().map(|p| p.iter().flat_map(|&b| [if is_gap(b) { b'-' } else { b'N' }; 3]).collect()).collect();
+    let free = |s: &[u8]| (s.iter().take_while(|b| **b == b'-').count(), s.iter().rev().take_while(|b| **b == b'-').count());
+    let before = rows.iter().zip(around).map(|(s, a)| a.0.saturating_sub(free(s).0)).max().unwrap_or(0);
+    let after = rows.iter().zip(around).map(|(s, a)| a.1.saturating_sub(free(s).1)).max().unwrap_or(0);
+    for (s, a) in rows.iter_mut().zip(around) {
+        s.splice(0..0, std::iter::repeat(b'-').take(before));
+        s.extend(std::iter::repeat(b'-').take(after));
+        let (x, y) = free(s);
+        let y = s.len() - y;
+        s[x - a.0..x].fill(b'N');
+        s[y..y + a.1].fill(b'N');
+    }
+    (rows, before)
 }
 
 impl Aligner {
@@ -383,6 +441,14 @@ pub fn align(a: &Alignment, kind: SeqType, program: &Program, how: Aligner, stop
     let mut notes = Vec::new();
     let nuc = kind.is_nucleotide();
     let codons = matches!(how, Aligner::Prank { codons: true, .. });
+    let coding = match how {
+        Aligner::ClustalOmega { protein, .. } => protein,
+        _ => None,
+    };
+    if coding.is_some() && !nuc {
+        return Err("Aligning by protein needs nucleotide sequences".into());
+    }
+    let (mut around, mut stops) = (vec![(0, 0); rows.len()], Vec::new());
     if codons {
         if !nuc {
             return Err("Aligning by codon needs nucleotide sequences".into());
@@ -392,6 +458,13 @@ pub fn align(a: &Alignment, kind: SeqType, program: &Program, how: Aligner, stop
             return Err(format!("Aligning by codon needs whole codons, starting at the first position. The length of {} of the sequences is not a multiple of 3: {}", bad.len(), list(&bad)));
         }
     }
+    let proteins: Vec<(usize, Vec<u8>)> = match coding {
+        Some(c) => {
+            let dna: Vec<Vec<u8>> = rows.iter().map(|r| r.residues.iter().map(|&b| plain(b, SeqType::Dna)).collect()).collect();
+            starts(&dna, c).into_iter().zip(&dna).map(|(f, s)| (f, genetic_code(c.code).translate(s, f))).collect()
+        }
+        None => Vec::new(),
+    };
     // Simple names: programs cut long ones or stop at unusual characters.
     let mut fasta = Vec::new();
     let mut cut = vec![0; rows.len()];
@@ -404,19 +477,31 @@ pub fn align(a: &Alignment, kind: SeqType, program: &Program, how: Aligner, stop
             }
             fasta.extend(s);
             cut[i] = n;
+        } else if let Some((f, p)) = proteins.get(i) {
+            if p.is_empty() {
+                return Err(format!("{} is too short to translate", a.names[i]));
+            }
+            around[i] = (*f, r.residues.len() - f - 3 * p.len());
+            if inner_stops(p) > 0 {
+                stops.push(a.names[i].as_str());
+            }
+            fasta.extend(p.iter().map(|&b| if b == b'*' { b'X' } else { b }));
         } else {
             fasta.extend(r.residues.iter().map(|&b| plain(b, kind)));
         }
         fasta.push(b'\n');
     }
+    if !stops.is_empty() {
+        notes.push(format!("{} {} stop codons inside, so {} may be read wrongly (a wrong genetic code, a reversed sequence or an insertion): {}", count(stops.len(), "sequence"), if stops.len() == 1 { "has" } else { "have" }, if stops.len() == 1 { "it" } else { "they" }, list(&stops)));
+    }
     let w = Work::new()?;
     w.write("in.fas", &fasta)?;
     let tool = how.tool();
     let out = match how {
-        Aligner::ClustalOmega { iterations, full } => {
+        Aligner::ClustalOmega { iterations, full, .. } => {
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
             let mut c = program.command(tool);
-            c.args(["-i", "in.fas", "-o", "out.fas", "--infmt=fa", "--outfmt=fa", "--force", "-t", if nuc { "DNA" } else { "Protein" }]);
+            c.args(["-i", "in.fas", "-o", "out.fas", "--infmt=fa", "--outfmt=fa", "--force", "-t", if nuc && coding.is_none() { "DNA" } else { "Protein" }]);
             c.arg(format!("--threads={}", threads));
             if iterations > 0 {
                 c.arg(format!("--iterations={}", iterations));
@@ -449,14 +534,20 @@ pub fn align(a: &Alignment, kind: SeqType, program: &Program, how: Aligner, stop
     let (log, Some(result)) = out else { return Err(format!("{} made no alignment. It printed:\n{}", tool.name(), tail(&out.0))) };
     drop(log);
 
-    let got = formats::parse_fasta(&result);
+    let mut got = formats::parse_fasta(&result);
+    let row_of = |n: &str| n.split_whitespace().next().and_then(|n| n.strip_prefix('s')).and_then(|n| n.parse::<usize>().ok()).filter(|&i| i < rows.len());
+    let mut first = 0;
+    if coding.is_some() {
+        let around: Vec<_> = got.names.iter().map(|n| row_of(n).map_or((0, 0), |i| around[i])).collect();
+        got.pad();
+        (got.seqs, first) = bases_of(&got.seqs, &around);
+    }
     // Codons left out go into columns of their own at the end.
     let width = got.ncol() + cut.iter().max().unwrap_or(&0);
     let mut b = a.clone();
     let mut done = vec![false; rows.len()];
     for (n, s) in got.names.iter().zip(&got.seqs) {
-        let i = n.split_whitespace().next().and_then(|n| n.strip_prefix('s')).and_then(|n| n.parse::<usize>().ok()).filter(|&i| i < rows.len());
-        let i = i.ok_or_else(|| format!("{} returned a sequence that was not sent ({})", tool.name(), n))?;
+        let i = row_of(n).ok_or_else(|| format!("{} returned a sequence that was not sent ({})", tool.name(), n))?;
         let mut s = s.clone();
         s.resize(s.len() + cut[i], b'N');
         s.resize(width, b'-');
@@ -469,6 +560,10 @@ pub fn align(a: &Alignment, kind: SeqType, program: &Program, how: Aligner, stop
             return Err(format!("{} left out {}, so nothing was changed", tool.name(), a.names[i]));
         }
         b.seqs[i] = vec![if r.missing.0 { b'?' } else { b'-' }; width];
+    }
+    if coding.is_some() && width > 0 {
+        // The codons are known now.
+        crate::seq::matrix::set_codons(&mut b, 0, width - 1, Some(first % 3));
     }
     if empty > 0 {
         notes.push(format!("{} without data {} not aligned and stayed empty.", count(empty, "sequence"), if empty == 1 { "was" } else { "were" }));
@@ -848,7 +943,7 @@ fn splits(t: &Tree, rows: usize) -> Vec<(usize, Split)> {
 }
 
 /// Random numbers (SplitMix64).
-struct Random(u64);
+pub(crate) struct Random(pub(crate) u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
@@ -860,7 +955,7 @@ impl Random {
     }
 
     /// A number below `n`.
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         ((self.next() as u128 * n as u128) >> 64) as usize
     }
 }
@@ -951,7 +1046,7 @@ pub fn distance_tree(a: &Alignment, kind: SeqType, program: &Program, o: &TreeOp
         return Err(e.into());
     }
     if !a.is_aligned() {
-        return Err("The sequences differ in length. Align them first (Alignment › Align sequences)".into());
+        return Err("The sequences differ in length. Align them first (Matrix › Align sequences)".into());
     }
     let nuc = kind.is_nucleotide();
     let mut planes: Vec<Planes> = a.seqs.iter().map(|s| Planes::new(s, kind)).collect();
@@ -1315,7 +1410,7 @@ mod tests {
     fn refusals() {
         let stop = AtomicBool::new(false);
         let p = Program::At("no-such-program".into());
-        let clustal = Aligner::ClustalOmega { iterations: 0, full: false };
+        let clustal = Aligner::ClustalOmega { iterations: 0, full: false, protein: None };
         let codon = Aligner::Prank { codons: true, keep_insertions: true, once: false };
         let a = aln(&[("a", "ACGT"), ("b", "ACG-"), ("c", "??--")]);
         let e = |a: &Alignment, k, h| align(a, k, &p, h, &stop).unwrap_err();
@@ -1330,10 +1425,43 @@ mod tests {
     }
 
     #[test]
+    fn proteins_back_to_bases() {
+        let dna = |s: &[&str]| s.iter().map(|s| s.as_bytes().to_vec()).collect::<Vec<_>>();
+        // The last can be read in two frames, but only one is like the others.
+        let rows = dna(&["ATGGCTAAACGTCTGACCGATTACGGATGGTAA", "CATGGCTAAACGTCTGACCGATTAC", "GGCAAAACGTCTGACAGACTATGGATGGT", "A"]);
+        assert_eq!(starts(&rows, Coding { code: 1, start: None }), [0, 1, 1, 0]);
+        assert_eq!(starts(&rows, Coding { code: 1, start: Some(2) }), [2, 2, 2, 1]);
+        let rows: Vec<Vec<u8>> = ["MK-A", "-KKA", "MK--"].iter().map(|s| s.as_bytes().to_vec()).collect();
+        let (b, first) = bases_of(&rows, &[(1, 0), (2, 1), (0, 2)]);
+        assert_eq!(b.iter().map(|s| String::from_utf8_lossy(s).into_owned()).collect::<Vec<_>>(), ["NNNNNNN---NNN-", "--NNNNNNNNNNNN", "-NNNNNNNN-----"]);
+        assert_eq!(first, 1);
+    }
+
+    #[test]
+    fn by_protein() {
+        let Some(p) = here(Tool::ClustalOmega) else { return };
+        let stop = AtomicBool::new(false);
+        let how = Aligner::ClustalOmega { iterations: 0, full: false, protein: Some(Coding { code: 1, start: None }) };
+        // The second has lost a codon, the third starts in one.
+        let a = aln(&[("a", "ATGGCTAAACGTCTGACCGATTACGGATGGTAA"), ("b", "ATGGCTAAACGTGATTAC---GGATGGTAA"), ("c", "GGCAAAACGTCTGACAGACTATGGATGGT")]);
+        let (b, notes) = align(&a, SeqType::Dna, &p, how, &stop).unwrap();
+        assert!(b.is_aligned() && b.ncol() == 33 && notes.is_empty(), "{:?} {:?}", b, notes);
+        assert_eq!(b.labels.iter().map(|l| l.codon).collect::<Vec<_>>()[..4], [1, 2, 3, 1]);
+        for (s, t) in a.seqs.iter().zip(&b.seqs) {
+            let bare = |s: &[u8]| s.iter().copied().filter(|b| *b != b'-').collect::<Vec<_>>();
+            assert_eq!(bare(s), bare(t));
+        }
+        // Gaps are whole codons.
+        assert!(b.seqs[1].chunks(3).all(|c| c.iter().all(|b| *b == b'-') || !c.contains(&b'-')), "{:?}", b);
+        assert!(b.seqs[2].starts_with(b"--GGCA") || b.seqs[2].starts_with(b"----GGCA"), "{:?}", String::from_utf8_lossy(&b.seqs[2]));
+        assert!(align(&a, SeqType::Protein, &p, how, &stop).is_err());
+    }
+
+    #[test]
     fn clustal_omega() {
         let Some(p) = here(Tool::ClustalOmega) else { return };
         let stop = AtomicBool::new(false);
-        let how = Aligner::ClustalOmega { iterations: 1, full: true };
+        let how = Aligner::ClustalOmega { iterations: 1, full: true, protein: None };
         let a = aln(&[("Homo sapiens (human)", "acgtTTGACCAGTRACCATGGATTACCA--"), ("x", "???ACGTTTGACCATGGATTACCA"), ("no data", "????"), ("x", "ACGTTTGACCAGT?ACCATGGATTACCA")]);
         let (b, notes) = align(&a, SeqType::Dna, &p, how, &stop).unwrap();
         assert!(b.is_aligned() && b.names == a.names && notes.len() == 1, "{:?}", notes);

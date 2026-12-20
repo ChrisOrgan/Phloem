@@ -294,7 +294,7 @@ impl LabelEdit {
                     e.states += 1;
                 }
                 if ui.button("Clear all").clicked() {
-                    e.draft.iter_mut().for_each(|l| *l = Label::default());
+                    e.draft.iter_mut().for_each(|l| (l.name, l.states) = Default::default());
                 }
             });
         });

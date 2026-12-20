@@ -30,7 +30,7 @@ pub struct Section {
 }
 
 /// After the comment that starts at `i`, which may hold others.
-fn after_comment(t: &[u8], mut i: usize) -> usize {
+pub(super) fn after_comment(t: &[u8], mut i: usize) -> usize {
     let mut depth = 0;
     while i < t.len() {
         match t[i] {
@@ -50,7 +50,7 @@ fn after_comment(t: &[u8], mut i: usize) -> usize {
 
 /// After the quoted word that starts at `i`. Without a closing quote in the line, the
 /// quote is a character like others.
-fn after_quote(t: &[u8], i: usize) -> usize {
+pub(super) fn after_quote(t: &[u8], i: usize) -> usize {
     let mut j = i + 1;
     while j < t.len() && t[j] != b'\n' {
         if t[j] == t[i] {
@@ -94,6 +94,14 @@ fn breaks_off(t: &[u8], i: usize) -> bool {
     is_word(t, w, "BEGIN") && next > w.1 && t.get(skip_blank(t, word_end(t, next))) == Some(&b';')
 }
 
+/// How many bytes from `i` on are only letters, digits, `_`, `-` and `?`, as most of a matrix
+/// is. Looks at many at a time.
+fn plain_run(t: &[u8], i: usize) -> usize {
+    let plain = |b: u8| ((b | 32).wrapping_sub(b'a') < 26) | (b.wrapping_sub(b'0') < 10) | (b == b'_') | (b == b'-') | (b == b'?');
+    let whole = t[i..].chunks_exact(32).take_while(|c| c.iter().fold(true, |x, &b| x & plain(b))).count() * 32;
+    whole + t[i + whole..].iter().take_while(|&&b| plain(b)).count()
+}
+
 /// The command after `from`.
 fn command(t: &[u8], from: usize) -> Option<Command> {
     let start = skip_blank(t, from);
@@ -117,6 +125,13 @@ fn command(t: &[u8], from: usize) -> Option<Command> {
             break;
         }
         line = false;
+        let n = plain_run(t, i);
+        if n > 0 {
+            i += n;
+            word = matches!(t[i - 1], b'-' | b'?');
+            last = i;
+            continue;
+        }
         i = match b {
             b'[' => after_comment(t, i),
             b'\'' | b'"' if word => after_quote(t, i),
@@ -423,6 +438,20 @@ pub fn whole_value(v: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quotes_and_comments_after_long_words() {
+        let long = "ACGT-?_x".repeat(9);
+        for (s, n) in [
+            (format!("{}'a;b' c;", long), long.len() + 2), // not a quote inside a word
+            (format!("{}-'a;b' c;", long), long.len() + 8),
+            (format!("{}[x;y]{};", long, long), 2 * long.len() + 5),
+            (format!("{}\nEND;", long), long.len()),
+        ] {
+            let c = command(s.as_bytes(), 0).unwrap();
+            assert_eq!(c.text.1, n, "{}", s);
+        }
+    }
 
     const FILE: &str = "#NEXUS\n[A title; with BEGIN X;]\nBEGIN DATA;\n  DIMENSIONS NTAX=2 NCHAR=4;\n  [note]\n  FORMAT DATATYPE=DNA MISSING=? GAP=-;\n  MATRIX\n  O'Brien AC;GT\n;\nEND;\n\nbegin mrbayes;\n  [model]\n  lset nst=6;\n  outgroup 'a; b';\nend;\n";
 

@@ -61,7 +61,7 @@ const GROUPS: &[(&str, &[Reference])] = &[
             r("LogDet", "Lockhart PJ, Steel MA, Hendy MD, Penny D (1994) Recovering evolutionary trees under a more realistic model of sequence evolution. Molecular Biology and Evolution 11: 605–612.", "https://doi.org/10.1093/oxfordjournals.molbev.a040136"),
             r("Gamma rates across sites", "Jin L, Nei M (1990) Limitations of the evolutionary parsimony method of phylogenetic analysis. Molecular Biology and Evolution 7: 82–102.", "https://doi.org/10.1093/oxfordjournals.molbev.a040588"),
             r("Kimura's distance for proteins", "Kimura M (1983) The Neutral Theory of Molecular Evolution. Cambridge University Press.", "https://doi.org/10.1017/CBO9780511623486"),
-            r("Poisson correction for proteins (Alignment › Distance matrix)", "Zuckerkandl E, Pauling L (1965) Evolutionary divergence and convergence in proteins. In: Bryson V, Vogel HJ (eds.) Evolving Genes and Proteins, pp. 97–166. Academic Press.", "https://doi.org/10.1016/B978-1-4832-2734-4.50017-6"),
+            r("Poisson correction for proteins (Matrix › Distance matrix)", "Zuckerkandl E, Pauling L (1965) Evolutionary divergence and convergence in proteins. In: Bryson V, Vogel HJ (eds.) Evolving Genes and Proteins, pp. 97–166. Academic Press.", "https://doi.org/10.1016/B978-1-4832-2734-4.50017-6"),
         ],
     ),
     (

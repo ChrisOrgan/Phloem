@@ -1,4 +1,4 @@
-//! Alignment › BLAST search: what to search for, and the matches to add to the alignment.
+//! Matrix › BLAST search: what to search for, and the matches to add to the alignment.
 
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -300,7 +300,7 @@ impl PhloemApp {
                 ui.separator();
             }
             ui.label(RichText::new("The matches open here when they arrive. You can go on working, but closing Phloem ends the wait.").weak().small());
-            hide = ui.button("Hide").on_hover_text("The search goes on. Alignment › BLAST progress shows this again").clicked();
+            hide = ui.button("Hide").on_hover_text("The search goes on. Matrix › BLAST progress shows this again").clicked();
         });
         self.blast.progress_open = open && !hide;
         // The clocks run without the mouse moving.
@@ -399,9 +399,12 @@ impl PhloemApp {
         let (first, old, open) = (v.aln.len(), v.aln.ncol(), self.blast.new_columns);
         let mut done = Default::default();
         v.edit_all(|a| {
+            let before = a.clone();
             done = blast::add(a, &query, &hits, r.kind, open, fill);
             if a.ncol() != old {
-                a.labels.clear(); // they would be at the wrong columns
+                let order = crate::seq::edit::follow(&before, &a.seqs);
+                let seqs = std::mem::replace(&mut a.seqs, before.seqs);
+                crate::seq::edit::moved_columns(a, seqs, &order);
             }
         });
         let new = v.aln.ncol();
@@ -416,7 +419,6 @@ impl PhloemApp {
         if done.left_out > 0 {
             notes.push(format!("{} inserted residues had no column here and were left out.", done.left_out));
         }
-        notes.extend(super::program_windows::columns_note(t, old, new));
         if !notes.is_empty() {
             self.notes = Some(("BLAST matches added".into(), notes));
         }

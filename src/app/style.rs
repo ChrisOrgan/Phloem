@@ -168,6 +168,15 @@ pub fn residue_color(b: u8, t: SeqType) -> Option<Color32> {
     Some(Color32::from_rgb(rgb.0, rgb.1, rgb.2))
 }
 
+/// Stop codons, and the mark of a note.
+pub const STOP: Color32 = Color32::from_rgb(0xc2, 0x1f, 0x2e);
+
+/// Background by position in the codon (from 0).
+pub fn codon_color(p: u8) -> Color32 {
+    let (r, g, b) = STATE_COLORS[[0, 2, 1][p as usize % 3]];
+    Color32::from_rgb(r, g, b)
+}
+
 pub const SCROLLBAR: f32 = 12.0;
 
 /// A scroll bar over a range of `total` units of which `visible` show at once.

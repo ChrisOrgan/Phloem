@@ -190,6 +190,8 @@ pub struct MatrixBlock {
     pub lines: (usize, usize),
     /// The line each taxon (by row) starts on in this block; usize::MAX if absent.
     pub rows: Vec<usize>,
+    /// Written also when it has no columns left, since it is being edited.
+    pub keep: bool,
 }
 
 /// A set of named sequences (not necessarily of equal length).
@@ -208,8 +210,45 @@ pub struct Alignment {
     /// edited, renamed and reordered taxa keep their own data in the other blocks.
     /// `usize::MAX` for a new taxon. Empty when not tracked.
     pub ids: Vec<usize>,
-    /// Names of the columns and their states, in NEXUS. May be shorter than the rows.
+    /// Names of the columns and their states, in NEXUS, and what else is known of them.
+    /// May be shorter than the rows.
     pub labels: Vec<Label>,
+    /// What is known of the taxa beside their sequences. May be shorter than `seqs`.
+    pub rows: Vec<RowInfo>,
+    /// Tells the columns apart while they are edited, to keep numbers in the file right.
+    /// Empty when not tracked.
+    pub cols: Vec<ColId>,
+}
+
+/// `Alignment::ids` from here on are of rows that were not in the file.
+pub const NEW_ROW: usize = usize::MAX / 2;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RowInfo {
+    /// Left out of analyses.
+    pub excluded: bool,
+    /// Notes on cells, by column.
+    pub notes: Vec<(usize, String)>,
+}
+
+/// A number no other column has, and that of the column it is a copy of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColId {
+    pub id: usize,
+    pub copy_of: Option<usize>,
+}
+
+impl ColId {
+    pub fn new() -> ColId {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        ColId { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), copy_of: None }
+    }
+}
+
+impl Default for ColId {
+    fn default() -> Self {
+        ColId::new()
+    }
 }
 
 impl Alignment {
@@ -220,6 +259,30 @@ impl Alignment {
         }
         self.names = idx.iter().map(|&i| self.names[i].clone()).collect();
         self.seqs = idx.iter().map(|&i| self.seqs[i].clone()).collect();
+        if !self.rows.is_empty() {
+            self.rows = idx.iter().map(|&i| self.row(i)).collect();
+        }
+    }
+
+    pub fn row(&self, r: usize) -> RowInfo {
+        self.rows.get(r).cloned().unwrap_or_default()
+    }
+
+    pub fn row_mut(&mut self, r: usize) -> &mut RowInfo {
+        if self.rows.len() <= r {
+            self.rows.resize(r + 1, RowInfo::default());
+        }
+        &mut self.rows[r]
+    }
+
+    /// Whether a column is marked as left out.
+    pub fn excluded(&self, col: usize) -> bool {
+        self.labels.get(col).map_or(false, |l| l.excluded)
+    }
+
+    /// Starts to tell the columns apart.
+    pub fn track(&mut self) {
+        self.cols = (0..self.ncol()).map(|_| ColId::new()).collect();
     }
 
     /// How a cell is written in NEXUS: itself, or its polymorphic set.
@@ -380,6 +443,9 @@ pub fn parse_phylip(bytes: &[u8]) -> Result<Alignment, ParseError> {
         return err("PHYLIP header must give the number of taxa and characters");
     }
     let (ntax, nchar) = (nums[0], nums[1]);
+    if ntax == 0 {
+        return err("The PHYLIP header gives 0 taxa");
+    }
     let body: Vec<&[u8]> = ls.collect();
     if body.len() < ntax {
         return err(format!("PHYLIP header says {} taxa but the file has {} lines", ntax, body.len()));
@@ -672,7 +738,7 @@ pub fn parse_nexus(bytes: &[u8]) -> Result<Alignment, ParseError> {
                 if r == 0 {
                     // The first taxon starts each interleaved block.
                     let first = if comments.is_empty() { *line } else { comment_line };
-                    a.blocks.push(MatrixBlock { start: a.seqs[0].len(), comments: std::mem::take(&mut comments), lines: (first, *line), rows: Vec::new() });
+                    a.blocks.push(MatrixBlock { start: a.seqs[0].len(), comments: std::mem::take(&mut comments), lines: (first, *line), ..Default::default() });
                 }
                 comments.clear();
                 if let Some(b) = a.blocks.last_mut() {
@@ -795,16 +861,18 @@ impl Alignment {
             datatype: None,
             ids: (0..self.len()).collect(),
             labels: self.labels.get(s.min(self.labels.len())..e.min(self.labels.len())).unwrap_or(&[]).to_vec(),
+            rows: self.rows.iter().map(|r| RowInfo { excluded: r.excluded, notes: r.notes.iter().filter(|n| n.0 >= s && n.0 < e).map(|n| (n.0 - s, n.1.clone())).collect() }).collect(),
+            cols: Vec::new(),
         }
     }
 }
 
-/// Puts an edited block (from [`Alignment::block_alignment`]) back into the full
+/// Puts the edited block `k` (from [`Alignment::block_alignment`]) back into the full
 /// matrix in place of columns start..end. Rows are matched by `ids`, or without them by
 /// name and then, for renamed rows, in order; taxa deleted or reordered in the block are deleted or reordered in every
 /// block, since a NEXUS matrix has one set of taxa. Later blocks move with any change
 /// in the block's width.
-pub fn merge_block(full: &Alignment, block: &Alignment, start: usize, end: usize) -> Alignment {
+pub fn merge_block(full: &Alignment, block: &Alignment, k: usize, start: usize, end: usize) -> Alignment {
     let block = padded(block);
     let width = block.ncol();
     let ncol = full.ncol().max(end);
@@ -818,8 +886,8 @@ pub fn merge_block(full: &Alignment, block: &Alignment, start: usize, end: usize
             Some(j)
         })
         .collect();
-    if block.ids.len() == block.len() && block.ids.iter().all(|&j| j < full.len() || j == usize::MAX) {
-        src = block.ids.iter().map(|&j| (j != usize::MAX).then_some(j)).collect();
+    if block.ids.len() == block.len() && block.ids.iter().all(|&j| j < full.len() || j >= NEW_ROW) {
+        src = block.ids.iter().map(|&j| (j < NEW_ROW).then_some(j)).collect();
     } else {
         for s in src.iter_mut().filter(|s| s.is_none()) {
             if let Some(j) = (0..full.len()).find(|&j| !used[j]) {
@@ -851,9 +919,21 @@ pub fn merge_block(full: &Alignment, block: &Alignment, start: usize, end: usize
         }
         row.extend_from_slice(&base[end..]);
         out.push(name.clone(), row);
+        let (new, old) = (block.row(i), src[i].map(|j| full.row(j)).unwrap_or_default());
+        let before = old.notes.iter().filter(|n| n.0 < start).cloned();
+        let here = new.notes.iter().map(|n| (n.0 + start, n.1.clone()));
+        let after = old.notes.iter().filter(|n| n.0 >= end).map(|n| (n.0 - end + start + width, n.1.clone()));
+        let r = RowInfo { excluded: new.excluded, notes: before.chain(here).chain(after).collect() };
+        if r != RowInfo::default() {
+            *out.row_mut(i) = r;
+        }
     }
     out.blocks = full.blocks.clone();
-    for b in out.blocks.iter_mut().filter(|b| b.start >= end && b.start > start) {
+    if let Some(b) = out.blocks.get_mut(k) {
+        b.keep = true;
+    }
+    // Blocks without columns start where the next one does, so go by their order.
+    for b in out.blocks.iter_mut().skip(k + 1) {
         b.start = b.start - (end - start) + width;
     }
     let part = |l: &[Label], a: usize, b: usize| (a..b).map(|i| l.get(i).cloned().unwrap_or_default()).collect::<Vec<_>>();
@@ -1063,7 +1143,7 @@ fn matrix_blocks(a: &Alignment, ncol: usize) -> Vec<(usize, usize, &[String])> {
     for (k, b) in a.blocks.iter().enumerate() {
         let s = if k == 0 { 0 } else { b.start.min(ncol) };
         let e = a.blocks.get(k + 1).map_or(ncol, |n| n.start.min(ncol)).max(s);
-        if e > s || k == 0 {
+        if e > s || k == 0 || b.keep {
             out.push((s, e, &b.comments));
         }
     }
@@ -1202,7 +1282,8 @@ pub fn nexus_matrix_edit(text: &[u8], a: &Alignment, crlf: bool) -> Option<(usiz
     };
     let mut matrix = write_nexus_matrix(a);
     let (mut old, places) = labels::read(text);
-    let mut new = a.labels.clone();
+    // The rest that is known of the columns is written in other sections.
+    let mut new: Vec<Label> = a.labels.iter().map(Label::names).collect();
     labels::tidy(&mut old, a.ncol());
     labels::tidy(&mut new, a.ncol());
     if old != new || (new.is_empty() && !places.is_empty()) {
@@ -1212,18 +1293,24 @@ pub fn nexus_matrix_edit(text: &[u8], a: &Alignment, crlf: bool) -> Option<(usiz
         }
         for (s, e) in places {
             let space = text[e..].iter().take_while(|b| b.is_ascii_whitespace()).count();
-            edits.push((s, e + space, Vec::new()));
+            // One without its `;` goes on into the matrix.
+            if s < matrix_start {
+                edits.push((s, (e + space).min(matrix_start), Vec::new()));
+            }
         }
     }
     if crlf {
         matrix = String::from_utf8_lossy(&matrix).replace('\n', "\r\n").into_bytes();
     }
     edits.push((matrix_start, matrix_end, matrix));
-    edits.sort_by_key(|e| e.0);
+    edits.sort_by_key(|e| (e.0, e.1));
     let start = edits[0].0;
     let mut out = Vec::new();
     let mut at = start;
     for (s, e, bytes) in edits {
+        if s < at {
+            continue; // inside what was just replaced
+        }
         out.extend_from_slice(&text[at..s]);
         out.extend_from_slice(&bytes);
         at = e;
@@ -1304,7 +1391,7 @@ mod tests {
         for (n, s) in [("a", "AC"), ("z", "GG"), ("new", "TT")] {
             block.push(n, s.as_bytes().to_vec());
         }
-        let m = merge_block(&full, &block, 0, 2);
+        let m = merge_block(&full, &block, 0, 0, 2);
         assert_eq!(m.names, ["a", "z", "new"]);
         assert_eq!(m.seqs, [&b"ACGG"[..], b"GGAA", b"TT??"].map(<[u8]>::to_vec));
     }
@@ -1428,7 +1515,7 @@ mod tests {
         b.names[1] = "C renamed".into();
         b.select_rows(&[1, 0]);
         let (s, e) = full.block_range(1);
-        let merged = merge_block(&full, &b, s, e);
+        let merged = merge_block(&full, &b, 1, s, e);
         assert_eq!(merged.names, vec!["C renamed", "A b"]);
         assert_eq!(merged.seqs[0], [b'?', SET_BASE + 1, b'0', b'A', b'C', b'-', b'T', b'-']);
         assert_eq!(merged.seqs[1], [b'0', SET_BASE, b'1', b'A', b'C', b'R', b'T', b'G']);
@@ -1441,6 +1528,17 @@ mod tests {
     }
 
     #[test]
+    fn damaged_headers_do_not_stop_an_edit() {
+        // NTAX inside labels that are rewritten.
+        let t = b"#NEXUS\nBEGIN DATA;\nDIMENSIONS NCHAR=2;\nFORMAT DATATYPE=STANDARD;\nCHARSTATELABELS 1 NTAX=5, 2 b;\nMATRIX\nA 01\nB 10\n;\nEND;\n";
+        let mut a = parse_nexus(t).unwrap();
+        a.labels = vec![Label { name: "new".into(), ..Default::default() }, Label::default()];
+        let (s, e, bytes) = nexus_matrix_edit(t, &a, false).unwrap();
+        assert!(parse_nexus(&[&t[..s], &bytes, &t[e..]].concat()).is_ok());
+        assert!(parse_phylip(b"0 3\nA ACG\n").is_err());
+    }
+
+    #[test]
     fn merge_follows_deleted_and_renamed_rows() {
         let mut full = parse_nexus(MIXED).unwrap();
         full.push("D", b"222GGGG".to_vec());
@@ -1449,7 +1547,7 @@ mod tests {
         b.select_rows(&[2, 1]);
         b.names[0] = "renamed".into();
         let (s, e) = full.block_range(1);
-        let m = merge_block(&full, &b, s, e);
+        let m = merge_block(&full, &b, 1, s, e);
         assert_eq!(m.names, vec!["renamed", "C"]);
         assert_eq!(m.seqs[0], b"222GGGG"); // its own morphology, not the deleted taxon's
         assert_eq!(m.seqs[1], full.seqs[1]);

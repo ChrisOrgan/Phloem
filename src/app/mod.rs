@@ -2,11 +2,14 @@
 
 mod aln_view;
 mod blast_window;
+mod character_list;
 mod editor;
 mod extras;
+mod find_files;
 mod problems;
 mod fonts;
 mod lines;
+mod matrix_windows;
 mod name_windows;
 mod nexus_window;
 mod print;
@@ -27,11 +30,15 @@ use regex::bytes::{Regex, RegexBuilder};
 
 use aln_view::AlnView;
 use editor::{EditorState, Highlight};
+use find_files::Where;
 use lines::{CaseOp, LineOp};
+use matrix_windows::{ColorBy, Letters, Look, MatrixTool, Reference};
 use tree_view::TreeView;
 
 use crate::encoding::{self, Encoding};
+use crate::seq::characters;
 use crate::seq::labels;
+use crate::seq::matrix;
 use crate::seq::nexus_sections;
 use crate::seq::alphabet::{guess_type, iupac_motif_regex, SeqType, GENETIC_CODES};
 use crate::seq::convert::{self, Names};
@@ -394,21 +401,38 @@ impl Tab {
             // comments, trees and other blocks as they are. A view of one block is
             // first put back into the full matrix.
             let text = self.doc.to_vec();
+            let all_columns = if v.block.is_some() { formats::parse_nexus(&text).map_or(0, |a| a.ncol()) } else { 0 };
             let full = full_matrix(&text, v);
-            if let Some((s, e, bytes)) = full.and_then(|a| formats::nexus_matrix_edit(&text, &a, self.doc.uses_crlf())) {
+            let edit = full.and_then(|a| Some((formats::nexus_matrix_edit(&text, &a, self.doc.uses_crlf())?, a)));
+            if let Some(((s, e, bytes), a)) = edit {
                 // New names go wherever the file lists taxa, as in its trees.
                 let renames = v.renames();
-                let (s, e, bytes) = if renames.is_empty() {
-                    (s, e, bytes)
-                } else {
-                    let whole = [&text[..s], &bytes, &text[e..]].concat();
-                    let whole = labels::rename_taxa(&whole, &renames).unwrap_or(whole);
-                    nexus_sections::smallest(&self.doc, (0, text.len(), whole))
-                };
+                let mut whole = [&text[..s], &bytes, &text[e..]].concat();
+                if let Some(t) = Some(&renames).filter(|r| !r.is_empty()).and_then(|r| labels::rename_taxa(&whole, r)) {
+                    whole = t;
+                }
+                let (added, gone) = v.new_taxa();
+                if let Some(t) = characters::taxlabels_edit(&whole, &added, &gone, self.doc.uses_crlf()) {
+                    whole = t;
+                }
+                // Sets, notes and the like follow the columns and taxa they are about.
+                let (mut cols, mut old_cols) = v.column_moves();
+                if let Some(b) = &v.block {
+                    let rest = all_columns.saturating_sub(b.end);
+                    cols = (0..b.start).map(Some).chain(cols.into_iter().map(|c| c.map(|c| c + b.start))).chain((b.end..b.end + rest).map(Some)).collect();
+                    old_cols = all_columns;
+                }
+                let (rows, old_rows) = v.row_moves();
+                let moves = characters::Moves { cols: &cols, old_cols, rows: &rows, old_rows };
+                if let Some(t) = characters::update(&whole, &a, &moves, self.doc.uses_crlf()) {
+                    whole = t;
+                }
+                let (s, e, bytes) = nexus_sections::smallest(&self.doc, (0, text.len(), whole));
                 self.doc.replace(s, e, &bytes, EditKind::Other);
                 v.source_version = self.doc.version;
                 v.dirty = false;
                 v.names_written();
+                v.columns_written();
                 if let Some(b) = v.block.as_mut() {
                     // Lines and columns of the blocks may have moved.
                     if let Ok(full) = formats::parse_nexus(&self.doc.to_vec()) {
@@ -420,9 +444,9 @@ impl Tab {
                 return;
             }
         }
-        if v.block.is_some() {
-            // Never write one block over the whole file.
-            v.message = Some("Could not write the block back into the NEXUS matrix".into());
+        if self.format == Format::Nexus {
+            // Never write the matrix over the whole file, which may hold more.
+            v.message = Some("Could not write the changes back: the NEXUS matrix has mistakes. See Linting in the text view".into());
             return;
         }
         let bytes = formats::write(&v.aln, self.format, self.fasta_width);
@@ -503,10 +527,15 @@ impl Tab {
         if self.doc.len() > ALN_LIMIT {
             return Err("This file is too large for the alignment view (limit 1 GB)".into());
         }
-        let full = formats::parse(&self.doc.to_vec(), self.format).map_err(|e| e.0)?;
+        let text = self.doc.to_vec();
+        let mut full = formats::parse(&text, self.format).map_err(|e| e.0)?;
         if full.is_empty() {
             return Err("No sequences found".into());
         }
+        if self.format == Format::Nexus {
+            characters::read(&text, &mut full);
+        }
+        drop(text);
         let (a, block) = if self.format == Format::Nexus && full.blocks.len() > 1 {
             let k = full.block_at_line(cursor_line);
             let (start, end) = full.block_range(k);
@@ -526,6 +555,13 @@ impl Tab {
         if let (true, Some(old)) = (same, &self.aln) {
             v.cursor = old.cursor;
             v.anchor = old.anchor;
+            v.clamp();
+        }
+        if let Some(old) = self.aln.as_mut() {
+            v.look = std::mem::take(&mut old.look);
+            if let (true, Some(_)) = (same, &old.list) {
+                v.list = old.list.take();
+            }
         }
         if let Some(b) = &block {
             v.message = Some(format!("Showing block {} of {}{}", b.index + 1, b.lines.len(), if b.label.is_empty() { String::new() } else { format!(": {}", b.label) }));
@@ -533,6 +569,9 @@ impl Tab {
         v.block = block;
         v.seq_type = seq_type;
         v.nexus = self.format == Format::Nexus;
+        if v.nexus {
+            v.track();
+        }
         self.aln = Some(v);
         Ok(())
     }
@@ -615,6 +654,15 @@ struct FindState {
 }
 
 impl FindState {
+    /// What to put in place of a match. Only a regular expression has groups such as `$1`.
+    fn replacement(&self) -> String {
+        if self.regex && !self.iupac {
+            self.replace.clone()
+        } else {
+            self.replace.replace('$', "$$")
+        }
+    }
+
     fn regex(&self) -> Result<Regex, String> {
         if self.query.is_empty() {
             return Err("Nothing to find".into());
@@ -671,8 +719,10 @@ enum Action {
     Undo,
     Redo,
     SelectAll,
-    Find,
+    Find(Where),
     FindNext(bool),
+    /// Lists the matches in all open files or the folder.
+    FindAll,
     Replace,
     ReplaceAll,
     GoTo,
@@ -683,6 +733,9 @@ enum Action {
     Aln(AlnOp),
     DeleteColumns,
     DeleteRows,
+    Matrix(MatrixTool),
+    /// How the cells of the alignment view are shown.
+    Look(Look),
     /// Opens the dialog that removes sequences with too much missing data.
     Prune,
     SeqStats,
@@ -785,7 +838,10 @@ enum Source {
 /// the document the view was read from.
 fn full_matrix(text: &[u8], v: &AlnView) -> Option<formats::Alignment> {
     match &v.block {
-        Some(b) => formats::parse_nexus(text).ok().map(|full| formats::merge_block(&full, &v.aln, b.start, b.end)),
+        Some(b) => formats::parse_nexus(text).ok().map(|mut full| {
+            characters::read(text, &mut full);
+            formats::merge_block(&full, &v.aln, b.index, b.start, b.end)
+        }),
         None => Some(v.aln.clone()),
     }
 }
@@ -914,6 +970,7 @@ pub struct PhloemApp {
     settings: Settings,
     jobs: Vec<Job>,
     find: FindState,
+    files: find_files::FindFiles,
     goto: Option<String>,
     translate: bool,
     prune: Option<Prune>,
@@ -973,6 +1030,7 @@ impl PhloemApp {
             settings,
             jobs: Vec::new(),
             find: FindState { both_strands: true, ..Default::default() },
+            files: Default::default(),
             goto: None,
             translate: false,
             prune: None,
@@ -1263,7 +1321,7 @@ impl PhloemApp {
                     }
                 }
             }
-            Action::Find => {
+            Action::Find(place) => {
                 if let Some(t) = self.tab() {
                     if t.view == View::Text && t.editor.has_selection() {
                         let (a, b) = t.editor.selection();
@@ -1275,12 +1333,15 @@ impl PhloemApp {
                         }
                     }
                 }
+                self.find_in(place);
                 self.find.open = true;
                 self.find.focus = true;
             }
             Action::FindNext(forward) => self.find_next(forward),
             Action::Replace => self.replace_one(),
+            Action::ReplaceAll if self.files.place != Where::File => self.replace_all_files(),
             Action::ReplaceAll => self.replace_all(),
+            Action::FindAll => self.find_all_files(false),
             Action::GoTo => self.goto = Some(String::new()),
             Action::SetView(v) => self.set_view(v),
             Action::Seq(op) => self.seq_op(op),
@@ -1297,6 +1358,16 @@ impl PhloemApp {
                             v.delete_selected_rows()
                         }
                     }
+                }
+            }
+            Action::Matrix(tool) => {
+                if let Some(v) = self.tab().filter(|t| t.view == View::Alignment).and_then(|t| t.aln.as_mut()) {
+                    v.matrix_tool(tool);
+                }
+            }
+            Action::Look(look) => {
+                if let Some(v) = self.tab().and_then(|t| t.aln.as_mut()) {
+                    v.look = look;
                 }
             }
             Action::Prune => {
@@ -1612,7 +1683,7 @@ impl PhloemApp {
                 let name = format!("{} – {}", op.label(), t.name);
                 self.new_tab(name, formats::write_fasta(&out, 60), Some(Format::Fasta));
             } else {
-                v.edit_rows(&rows, |s| op.apply(s));
+                v.apply(&rows, op);
                 self.status = format!("{} applied to {} sequences", op.label(), rows.len());
             }
             return;
@@ -1764,7 +1835,7 @@ impl PhloemApp {
                 return;
             }
         };
-        let rep = self.find.replace.clone();
+        let rep = self.find.replacement();
         if let Some(t) = self.tab() {
             let (a, b) = t.editor.selection();
             if a != b {
@@ -1790,7 +1861,7 @@ impl PhloemApp {
                 return;
             }
         };
-        let rep = self.find.replace.clone().into_bytes();
+        let rep = self.find.replacement().into_bytes();
         let Some(t) = self.tabs.get_mut(self.active).filter(|t| t.loading.is_none()) else { return };
         t.sync_to_text();
         t.view = View::Text;
@@ -1829,8 +1900,9 @@ impl PhloemApp {
             c(shortcut(CMD, Key::S), Action::Save);
             c(shortcut(CMD, Key::O), Action::Open);
             c(shortcut(CMD, Key::N), Action::New);
-            c(shortcut(CMD, Key::F), Action::Find);
-            c(shortcut(CMD, Key::H), Action::Find);
+            c(shortcut(cmd_shift(), Key::F), Action::Find(Where::Folder));
+            c(shortcut(CMD, Key::F), Action::Find(Where::File));
+            c(shortcut(CMD, Key::H), Action::Find(Where::File));
             c(shortcut(CMD, Key::G), Action::GoTo);
             c(shortcut(CMD, Key::Comma), Action::Settings);
             c(shortcut(CMD, Key::P), Action::Print);
@@ -1903,7 +1975,9 @@ impl PhloemApp {
                 ui.separator();
                 item(ui, "Select all", Some(sc(CMD, Key::A)), Action::SelectAll, actions);
                 ui.separator();
-                item(ui, "Find / replace…", Some(sc(CMD, Key::F)), Action::Find, actions);
+                item(ui, "Find / replace…", Some(sc(CMD, Key::F)), Action::Find(Where::File), actions);
+                item(ui, "Find in open files…", None, Action::Find(Where::Open), actions);
+                item(ui, "Find in folder…", Some(sc(cmd_shift(), Key::F)), Action::Find(Where::Folder), actions);
                 item(ui, "Find next", Some("F3".into()), Action::FindNext(true), actions);
                 item(ui, "Find previous", Some("Shift+F3".into()), Action::FindNext(false), actions);
                 item(ui, "Go to line…", Some(sc(CMD, Key::G)), Action::GoTo, actions);
@@ -1948,6 +2022,9 @@ impl PhloemApp {
                     ui.close_menu();
                 }
                 ui.separator();
+                if let Some(v) = self.tabs.get(self.active).filter(|t| t.view == View::Alignment).and_then(|t| t.aln.as_ref()) {
+                    menu(ui, "Cells", 260.0, |ui| cells_menu(ui, v, actions));
+                }
                 check_row(ui, &mut self.settings.color_residues, "Color residues");
                 check_row(ui, &mut self.settings.brackets, "Color bracket pairs");
                 check_row(ui, &mut self.settings.line_numbers, "Line numbers");
@@ -1966,6 +2043,8 @@ impl PhloemApp {
                     item(ui, "Complement", None, Action::Seq(SeqOp::Complement), actions);
                     item(ui, "Reverse", None, Action::Seq(SeqOp::Reverse), actions);
                     ui.separator();
+                    item(ui, "Reading frame…", None, Action::Matrix(MatrixTool::ReadingFrame), actions);
+                    item(ui, "Find reversed sequences…", None, Action::Matrix(MatrixTool::Backwards), actions);
                     item(ui, "Translate…", None, Action::Translate, actions);
                     item(ui, "DNA → RNA (T → U)", None, Action::Seq(SeqOp::Transcribe), actions);
                     item(ui, "RNA → DNA (U → T)", None, Action::Seq(SeqOp::BackTranscribe), actions);
@@ -1983,7 +2062,39 @@ impl PhloemApp {
                     });
                     item(ui, "Sequence statistics", None, Action::SeqStats, actions);
                 });
-                menu(ui, "Alignment", 340.0, |ui| {
+                menu(ui, "Matrix", 340.0, |ui| {
+                    let nexus = self.tabs.get(self.active).map_or(false, |t| t.format == Format::Nexus);
+                    let mut tool = None;
+                    tool_rows(ui, &[("Add taxa…", MatrixTool::AddTaxa), ("Character list…", MatrixTool::List), ("Recode states…", MatrixTool::Recode)], nexus, &mut tool);
+                    menu(ui, "Taxa", 300.0, |ui| {
+                        item(ui, "Change names…", None, Action::ChangeNames, actions);
+                        tool_rows(ui, &[("Merge sequences…", MatrixTool::Merge), ("Exclude sequences", MatrixTool::ExcludeRows(true)), ("Include sequences", MatrixTool::ExcludeRows(false))], nexus, &mut tool);
+                        ui.separator();
+                        item(ui, "Delete selected sequences", None, Action::DeleteRows, actions);
+                        item(ui, "Remove incomplete sequences…", None, Action::Prune, actions);
+                        for op in [AlnOp::RemoveDuplicates, AlnOp::SanitizeNames] {
+                            item(ui, &op.label(), None, Action::Aln(op), actions);
+                        }
+                    });
+                    menu(ui, "Columns", 300.0, |ui| {
+                        item(ui, "Label columns…", None, Action::LabelColumns, actions);
+                        ui.separator();
+                        tool_rows(ui, COLUMN_TOOLS, nexus, &mut tool);
+                        ui.separator();
+                        item(ui, "Delete selected columns", None, Action::DeleteColumns, actions);
+                    });
+                    menu(ui, "Cells", 280.0, |ui| {
+                        tool_rows(ui, CELL_TOOLS, nexus, &mut tool);
+                        tool_rows(ui, &[("Note on this cell…", MatrixTool::Note)], nexus, &mut tool);
+                        item(ui, &AlnOp::PadWithGaps.label(), None, Action::Aln(AlnOp::PadWithGaps), actions);
+                    });
+                    let at = self.tabs.get(self.active).filter(|t| t.view == View::Alignment).and_then(|t| t.aln.as_ref()).map(|v| {
+                        let (r0, r1, _, _) = v.block();
+                        (v.cursor, (r0, r1))
+                    });
+                    menu(ui, "Sort sequences", 0.0, |ui| sort_menu(ui, at, actions));
+                    actions.extend(tool.map(Action::Matrix));
+                    ui.separator();
                     item(ui, "Align sequences (Clustal Omega, PRANK)…", None, Action::AlignWindow, actions);
                     item(ui, "Neighbor-joining tree (DecentTree)…", None, Action::TreeWindow, actions);
                     ui.separator();
@@ -2005,13 +2116,7 @@ impl PhloemApp {
                         item(ui, "Majority rule with IUPAC ties", None, Action::Consensus(true), actions);
                     });
                     ui.separator();
-                    item(ui, "Change sequence names…", None, Action::ChangeNames, actions);
-                    item(ui, "Label columns…", None, Action::LabelColumns, actions);
-                    ui.separator();
-                    item(ui, "Delete selected columns", None, Action::DeleteColumns, actions);
-                    item(ui, "Delete selected sequences", None, Action::DeleteRows, actions);
-                    item(ui, "Remove incomplete sequences…", None, Action::Prune, actions);
-                    ui.separator();
+                    item(ui, "Trim alignment…", None, Action::Matrix(MatrixTool::Trim), actions);
                     item(ui, &AlnOp::RemoveGapOnlyColumns.label(), None, Action::Aln(AlnOp::RemoveGapOnlyColumns), actions);
                     // A row like the others, with the number at its right end.
                     let r = ui.button(AlnOp::RemoveGappyColumns(self.settings.gappy).label());
@@ -2027,14 +2132,7 @@ impl PhloemApp {
                         }
                         item(ui, &AlnOp::RemoveThirdPositions.label(), None, Action::Aln(AlnOp::RemoveThirdPositions), actions);
                     });
-                    let at = self.tabs.get(self.active).filter(|t| t.view == View::Alignment).and_then(|t| t.aln.as_ref()).map(|v| {
-                        let (r0, r1, _, _) = v.block();
-                        (v.cursor, (r0, r1))
-                    });
-                    menu(ui, "Sort sequences", 0.0, |ui| sort_menu(ui, at, actions));
-                    for op in [AlnOp::PadWithGaps, AlnOp::RemoveDuplicates, AlnOp::SanitizeNames] {
-                        item(ui, &op.label(), None, Action::Aln(op), actions);
-                    }
+                    ui.add_enabled_ui(nexus, |ui| item(ui, &AlnOp::RemoveExcluded.label(), None, Action::Aln(AlnOp::RemoveExcluded), actions));
                     ui.separator();
                     item(ui, "Convert to another format…", None, Action::Convert, actions);
                 });
@@ -2286,6 +2384,7 @@ impl PhloemApp {
         let line = ui.visuals().widgets.noninteractive.bg_stroke;
         ui.visuals_mut().widgets.inactive.bg_stroke = line;
         ui.add_space(4.0);
+        let many = self.files.place != Where::File;
         ui.horizontal_wrapped(|ui| {
             label(ui, "Find");
             let r = ui.add(field(&mut self.find.query, width));
@@ -2293,17 +2392,20 @@ impl PhloemApp {
                 r.request_focus();
             }
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                actions.push(Action::FindNext(!ui.input(|i| i.modifiers.shift)));
+                actions.push(if many { Action::FindAll } else { Action::FindNext(!ui.input(|i| i.modifiers.shift)) });
                 r.request_focus();
             }
             in_field |= r.has_focus() || r.lost_focus();
+            if many && button(ui, "Find all") {
+                actions.push(Action::FindAll);
+            }
             if button(ui, "Find next") {
                 actions.push(Action::FindNext(true));
             }
             if button(ui, "Previous") {
                 actions.push(Action::FindNext(false));
             }
-            if button(ui, "Count") {
+            if !many && button(ui, "Count") {
                 match self.find.regex() {
                     Ok(re) => {
                         if let Some(t) = self.tabs.get(self.active) {
@@ -2336,13 +2438,17 @@ impl PhloemApp {
             ui.add_enabled(self.find.iupac, egui::Checkbox::new(&mut self.find.both_strands, "Both strands"));
             if !self.find.msg.is_empty() {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(&self.find.msg).weak());
+                ui.add(egui::Label::new(egui::RichText::new(&self.find.msg).weak()).truncate());
             }
+        });
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "In");
+            in_field |= self.find_where(ui);
         });
         ui.add_space(4.0);
         // Esc closes it, but first ends a column selection in the text.
         let block = self.tabs.get(self.active).map_or(false, |t| t.view == View::Text && t.editor.block.is_some());
-        if close || (ui.input(|i| i.key_pressed(Key::Escape)) && (in_field || !block)) {
+        if close || (ui.input(|i| i.key_pressed(Key::Escape)) && (in_field || !block) && !self.files.asking()) {
             self.find.open = false;
             if let Some(t) = self.tabs.get_mut(self.active) {
                 t.focus = true;
@@ -2351,6 +2457,7 @@ impl PhloemApp {
     }
 
     fn dialogs(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        self.files_window(ctx);
         self.program_windows(ctx);
         self.blast_windows(ctx);
         self.print_window(ctx);
@@ -2607,6 +2714,8 @@ impl PhloemApp {
                         ("Ctrl/Cmd + O, S, Shift+S, W, N", "Open, save, save as, close tab, new"),
                         ("Ctrl/Cmd + Z / Y", "Undo / redo"),
                         ("Ctrl/Cmd + F, F3, Shift+F3", "Find / replace, next, previous"),
+                        ("Ctrl/Cmd + ← / →", "Alignment view: move the selected columns"),
+                        ("Ctrl/Cmd + Shift + F", "Find / replace in a folder"),
                         ("Ctrl/Cmd + G", "Go to line (line:column)"),
                         ("Ctrl/Cmd + ,", "Settings"),
                         ("Ctrl/Cmd + P", "Print"),
@@ -2739,6 +2848,67 @@ fn menu<R>(ui: &mut egui::Ui, title: &str, width: f32, rows: impl FnOnce(&mut eg
     });
 }
 
+type Tools = &'static [(&'static str, MatrixTool)];
+
+const COLUMN_TOOLS: Tools = &[
+    ("Insert columns before", MatrixTool::InsertColumns { after: false }),
+    ("Insert columns after", MatrixTool::InsertColumns { after: true }),
+    ("Duplicate columns", MatrixTool::DuplicateColumns),
+    ("Move columns…", MatrixTool::MoveColumns),
+    ("Exclude columns", MatrixTool::ExcludeColumns(true)),
+    ("Include columns", MatrixTool::ExcludeColumns(false)),
+];
+
+const CELL_TOOLS: Tools = &[
+    ("Fill cells…", MatrixTool::Fill),
+    ("Find and change cells…", MatrixTool::FindCells),
+    ("Gaps → missing data", MatrixTool::Swap(matrix::Swap::GapsToMissing)),
+    ("Gaps at the ends → missing data", MatrixTool::Swap(matrix::Swap::EndGapsToMissing)),
+    ("Missing data → gaps", MatrixTool::Swap(matrix::Swap::MissingToGaps)),
+];
+
+/// A row for each tool. Some need a NEXUS file, which can hold what they add.
+fn tool_rows(ui: &mut egui::Ui, tools: &[(&str, MatrixTool)], nexus: bool, chosen: &mut Option<MatrixTool>) {
+    for &(label, t) in tools {
+        let on = nexus || !matches!(t, MatrixTool::ExcludeColumns(_) | MatrixTool::ExcludeRows(_) | MatrixTool::Note);
+        if ui.add_enabled(on, egui::Button::new(label)).on_disabled_hover_text("Needs a NEXUS file").clicked() {
+            *chosen = Some(t);
+            ui.close_menu();
+        }
+    }
+}
+
+/// How the cells are colored and what they show.
+fn cells_menu(ui: &mut egui::Ui, v: &AlnView, actions: &mut Vec<Action>) {
+    let now = &v.look;
+    let mut row = |ui: &mut egui::Ui, label: &str, new: Look| {
+        if radio_row(ui, new == *now, label).clicked() {
+            actions.push(Action::Look(new));
+            ui.close_menu();
+        }
+    };
+    note(ui, "Color by");
+    for (c, s) in [(ColorBy::Residue, "Residue or state"), (ColorBy::CodonPosition, "Codon position"), (ColorBy::AminoAcid, "Amino acid")] {
+        row(ui, s, Look { color: c, ..now.clone() });
+    }
+    ui.separator();
+    note(ui, "Letters");
+    for (l, s) in [(Letters::Residues, "Residues or states"), (Letters::Both, "Amino acids above the bases"), (Letters::AminoAcids, "Amino acids only")] {
+        row(ui, s, Look { letters: l, ..now.clone() });
+    }
+    ui.separator();
+    note(ui, "Show only differences from");
+    row(ui, "Nothing: show all", Look { differences: None, ..now.clone() });
+    row(ui, "The consensus", Look { differences: Some(Reference::Consensus), ..now.clone() });
+    if let Some(n) = v.aln.names.get(v.cursor.0) {
+        let short: String = n.chars().take(30).collect();
+        row(ui, &format!("{} (this sequence)", short), Look { differences: Some(Reference::Sequence(n.clone())), ..now.clone() });
+    }
+    if let Some(Reference::Sequence(n)) = now.differences.as_ref().filter(|d| !matches!(d, Reference::Sequence(n) if Some(n) == v.aln.names.get(v.cursor.0))) {
+        row(ui, &n.chars().take(40).collect::<String>(), now.clone());
+    }
+}
+
 /// A remark in a menu.
 fn note(ui: &mut egui::Ui, text: impl Into<String>) {
     menu_row(ui, |ui| ui.label(egui::RichText::new(text).weak().small()));
@@ -2767,6 +2937,7 @@ impl eframe::App for PhloemApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         ctx.set_visuals(if self.settings.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
         self.poll(ctx);
+        self.files_tick(ctx);
         self.extras_tick(ctx);
         self.check_tick(ctx);
 
@@ -2788,6 +2959,9 @@ impl eframe::App for PhloemApp {
         }
         if self.find.open {
             egui::TopBottomPanel::bottom("find").show(ctx, |ui| self.find_panel(ui, &mut actions));
+            if self.files.listing() {
+                egui::TopBottomPanel::bottom("matches").resizable(true).default_height(220.0).height_range(90.0..=600.0).show(ctx, |ui| self.matches_panel(ui));
+            }
         }
 
         let s = &self.settings;
@@ -2840,7 +3014,9 @@ impl eframe::App for PhloemApp {
                         }
                     }
                     if let Some(v) = t.aln.as_mut() {
+                        v.code = self.settings.genetic_code;
                         aln_view::show(ui, id.with("aln"), v, font, color, &mut actions);
+                        self.settings.genetic_code = v.code;
                     }
                 }
                 View::Tree => {
@@ -3034,7 +3210,7 @@ mod tests {
 
         // Labels change, and go with a deleted column.
         let v = t.aln.as_mut().unwrap();
-        v.edit_all(|a| a.labels[0] = labels::Label { name: "body (kg)".into(), states: vec!["small".into(), "large".into()] });
+        v.edit_all(|a| a.labels[0] = labels::Label { name: "body (kg)".into(), states: vec!["small".into(), "large".into()], ..Default::default() });
         (v.anchor, v.cursor) = ((0, 1), (2, 1));
         v.delete_selected_columns();
         t.sync_to_text();
@@ -3049,11 +3225,120 @@ mod tests {
         t.editor.set_cursor(NEX.find("AC-T").unwrap());
         t.ensure_aln().unwrap();
         let v = t.aln.as_mut().unwrap();
-        v.edit_all(|a| a.labels = vec![labels::Label::default(), labels::Label { name: "site".into(), states: vec![] }]);
+        v.edit_all(|a| a.labels = vec![labels::Label::default(), labels::Label { name: "site".into(), states: vec![], ..Default::default() }]);
         v.rename(vec![(0, "B".into())]);
         t.sync_to_text();
         let s = text(&t);
         assert!(s.contains("\n\t\t5 site\n") && s.matches("\tB  ").count() == 2 && !s.contains("A_b"), "{}", s);
+    }
+
+    #[test]
+    fn sets_follow_edits_in_a_block() {
+        let nex = format!("{}BEGIN SETS;\n\tCHARSET bones = 1-3;\n\tCHARSET coi = 4-7;\n\tCHARSET end = 6 7;\nEND;\n", NEX);
+        let mut t = Tab::new(1, "x.nex".into(), None, Document::from_bytes(nex.as_bytes().to_vec()));
+        t.editor.set_cursor(nex.find("AC-T").unwrap());
+        t.ensure_aln().unwrap();
+        let v = t.aln.as_mut().unwrap();
+        (v.anchor, v.cursor) = ((0, 1), (1, 1));
+        v.delete_selected_columns();
+        v.edit_all(|a| {
+            a.labels.resize(3, Default::default());
+            a.labels[2].excluded = true;
+            a.row_mut(1).notes.push((0, "odd".into()));
+        });
+        t.sync_to_text();
+        let s = text(&t);
+        for x in ["bones = 1-3;", "coi = 4-6;", "end = 5-6;", "EXSET * excluded = 6;", "TEXT TAXON=2 CHARACTER=4 TEXT='odd';", "NCHAR=6"] {
+            assert!(s.contains(x), "{} is not in {}", x, s);
+        }
+        // Undone in the view after it was written, and written again.
+        let v = t.aln.as_mut().unwrap();
+        v.undo();
+        v.undo();
+        t.sync_to_text();
+        let s = text(&t);
+        assert!(s.contains("NCHAR=7") && s.contains("coi = 4-7;") && s.contains("end = 6-7;") && !s.contains("EXSET") && !s.contains("odd"), "{}", s);
+        // One undo step in the text for each.
+        t.doc.undo();
+        t.doc.undo();
+        assert_eq!(text(&t), nex);
+        assert_eq!(t.doc.can_undo(), false);
+    }
+
+    #[test]
+    fn new_taxa_go_into_the_file() {
+        let nex = "#NEXUS\nBEGIN TAXA;\n\tDIMENSIONS NTAX=2;\n\tTAXLABELS A B;\nEND;\nBEGIN CHARACTERS;\n\tDIMENSIONS NCHAR=3;\n\tFORMAT DATATYPE=STANDARD;\n\tMATRIX\n\tA 010\n\tB 011\n;\nEND;\n";
+        let mut t = Tab::new(1, "x.nex".into(), None, Document::from_bytes(nex.as_bytes().to_vec()));
+        t.ensure_aln().unwrap();
+        let v = t.aln.as_mut().unwrap();
+        v.edit_all(|a| crate::seq::edit::add_rows(a, 1, &["New one".into(), "D".into()], b'?'));
+        v.edit_all(|a| a.row_mut(1).notes.push((2, "why".into())));
+        t.sync_to_text();
+        let s = text(&t);
+        assert!(s.contains("NTAX=4;\n\tTAXLABELS A B New_one D;") && s.contains("TAXON=3 CHARACTER=3") && s.contains("???"), "{}", s);
+        // Renamed after that, and one taken out again.
+        let v = t.aln.as_mut().unwrap();
+        v.edit_all(|a| a.names[1] = "Newer".into());
+        v.edit_all(|a| crate::seq::edit::delete_rows(a, &[2]));
+        t.sync_to_text();
+        assert!(text(&t).contains("NTAX=3;\n\tTAXLABELS A B Newer;"), "{}", text(&t));
+        let v = t.aln.as_mut().unwrap();
+        (0..4).for_each(|_| v.undo());
+        t.sync_to_text();
+        assert!(text(&t).contains("NTAX=2;\n\tTAXLABELS A B;") && !text(&t).contains("why"), "{}", text(&t));
+    }
+
+    #[test]
+    fn notes_stay_with_taxa_written_twice() {
+        let nex = "#NEXUS\nBEGIN DATA;\n\tDIMENSIONS NTAX=3 NCHAR=2;\n\tFORMAT DATATYPE=STANDARD;\n\tMATRIX\n\tA 01\n\tB 01\n\tC 01\n;\nEND;\nBEGIN NOTES;\n\tTEXT TAXON=3 TEXT=all_of_C;\n\tTEXT TAXON=3 CHARACTER=1 TEXT=c;\nEND;\n";
+        let mut t = Tab::new(1, "x.nex".into(), None, Document::from_bytes(nex.as_bytes().to_vec()));
+        t.ensure_aln().unwrap();
+        t.aln.as_mut().unwrap().edit_all(|a| crate::seq::edit::delete_rows(a, &[0]));
+        t.sync_to_text();
+        t.aln.as_mut().unwrap().edit_all(|a| a.seqs[0][0] = b'1');
+        t.sync_to_text();
+        let s = text(&t);
+        assert!(s.contains("TAXON=2 TEXT=all_of_C") && s.contains("TAXON=2 CHARACTER=1 TEXT=c"), "{}", s);
+    }
+
+    #[test]
+    fn a_block_without_columns_stays_itself() {
+        let nex = "#NEXUS\nBEGIN DATA;\nDIMENSIONS NTAX=2 NCHAR=4;\nFORMAT DATATYPE=DNA INTERLEAVE;\nMATRIX\n[one]\nA AC\nB GT\n\n[two]\nA TT\nB CC\n;\nEND;\n";
+        let mut t = Tab::new(1, "x.nex".into(), None, Document::from_bytes(nex.as_bytes().to_vec()));
+        t.ensure_aln().unwrap();
+        let v = t.aln.as_mut().unwrap();
+        assert!(v.block.is_some());
+        v.select_columns(0, 1);
+        v.delete_selected_columns();
+        t.sync_to_text();
+        let v = t.aln.as_mut().unwrap();
+        v.edit_all(|a| a.seqs = vec![b"G".to_vec(), b"-".to_vec()]);
+        t.sync_to_text();
+        let a = formats::parse_nexus(&t.doc.to_vec()).unwrap();
+        assert_eq!(a.seqs, [b"GTT".to_vec(), b"-CC".to_vec()], "{}", text(&t));
+        assert_eq!(a.blocks.iter().map(|b| b.start).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    #[test]
+    fn cursor_stays_inside_when_the_text_shrinks() {
+        let mut t = Tab::new(1, "x.fasta".into(), None, Document::from_bytes(b">a\nACGT\n>b\nACGT\n".to_vec()));
+        t.ensure_aln().unwrap();
+        t.aln.as_mut().unwrap().goto((1, 3));
+        t.doc.replace(0, t.doc.len(), b">a\nA\n", EditKind::Other);
+        t.ensure_aln().unwrap();
+        assert_eq!(t.aln.as_ref().unwrap().cursor, (0, 0));
+        t.aln.as_ref().unwrap().status();
+    }
+
+    #[test]
+    fn labels_without_an_end_are_replaced() {
+        let nex = "#NEXUS\n[note]\nBEGIN DATA;\n\tDIMENSIONS NTAX=1 NCHAR=2;\n\tFORMAT DATATYPE=STANDARD;\n\tCHARSTATELABELS 1 a, 2 b\n\tMATRIX\n\tA 01\n;\nEND;\nBEGIN TREES;\nEND;\n";
+        let mut t = Tab::new(1, "x.nex".into(), None, Document::from_bytes(nex.as_bytes().to_vec()));
+        t.ensure_aln().unwrap();
+        t.aln.as_mut().unwrap().edit_all(|a| a.seqs[0][0] = b'1');
+        t.sync_to_text();
+        let s = text(&t);
+        assert!(s.contains("[note]") && s.contains("A  11") && s.contains("BEGIN TREES;"), "{}", s);
     }
 
     #[test]

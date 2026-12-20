@@ -12,9 +12,22 @@ type Span = (usize, usize);
 pub struct Label {
     pub name: String,
     pub states: Vec<String>,
+    /// Left out of analyses.
+    pub excluded: bool,
+    /// The type of the character, such as `ord`. Empty: unordered.
+    pub kind: String,
+    /// Empty: 1.
+    pub weight: String,
+    /// Position in a codon, 1 to 3, or `characters::NONCODING`. 0: not known.
+    pub codon: u8,
 }
 
 impl Label {
+    /// Only its names: those of the column and of its states.
+    pub fn names(&self) -> Label {
+        Label { name: self.name.clone(), states: self.states.clone(), ..Default::default() }
+    }
+
     /// The name of a state of this character, for a cell of the matrix.
     pub fn state(&self, cell: u8) -> Option<&str> {
         let k = cell.is_ascii_digit().then(|| (cell - b'0') as usize)?;
@@ -30,13 +43,13 @@ pub fn tidy(labels: &mut Vec<Label>, ncol: usize) {
             l.states.pop();
         }
     }
-    while labels.last().map_or(false, |l| l.name.is_empty() && l.states.is_empty()) {
+    while labels.last().map_or(false, |l| *l == Label::default()) {
         labels.pop();
     }
 }
 
 /// A word without quotes, as it is meant: an underscore stands for a space.
-fn plain(word: &[u8]) -> String {
+pub(super) fn plain(word: &[u8]) -> String {
     let s = String::from_utf8_lossy(word);
     match s.strip_prefix('\'') {
         Some(q) => q.strip_suffix('\'').unwrap_or(q).replace("''", "'"),
@@ -213,7 +226,7 @@ mod tests {
     use super::*;
 
     fn label(name: &str, states: &[&str]) -> Label {
-        Label { name: name.into(), states: states.iter().map(|s| s.to_string()).collect() }
+        Label { name: name.into(), states: states.iter().map(|s| s.to_string()).collect(), ..Default::default() }
     }
 
     #[test]

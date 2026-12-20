@@ -6,16 +6,19 @@ use egui::{Align2, Event, Key, Modifiers, Pos2, Rect, Sense, Ui, Vec2};
 use super::editor::metrics;
 use super::{Action, View};
 use crate::seq::ops::{AlnOp, SeqOp};
+use super::character_list::CharacterList;
 use super::lines::CaseOp;
-use super::style::{palette, residue_color, scrollbar, SCROLLBAR};
-use crate::seq::alphabet::SeqType;
+use super::matrix_windows::{ColorBy, Letters, Look, MatrixTool, Reference, Window};
+use super::style::{codon_color, palette, residue_color, scrollbar, SCROLLBAR, STOP};
+use crate::seq::alphabet::{genetic_code, is_gap, SeqType};
 use crate::seq::edit;
-use crate::seq::formats::SET_BASE;
+use crate::seq::matrix;
+use crate::seq::formats::{ColId, RowInfo, NEW_ROW, SET_BASE};
 use crate::seq::Alignment;
 
 /// What an undo step restores.
 enum Undo {
-    Rows(Vec<(usize, Vec<u8>)>),
+    Rows(Vec<(usize, Vec<u8>, RowInfo)>),
     Full(Box<Alignment>),
 }
 
@@ -44,15 +47,32 @@ pub struct AlnView {
     /// Taxa in the text when the view was read or last written back.
     full_rows: usize,
     /// Their names there, by `Alignment::ids`.
-    names_in_text: Vec<String>,
+    names_in_text: std::collections::HashMap<usize, String>,
+    /// The `ids` of the rows in the text, in order.
+    rows_in_text: Vec<usize>,
     /// Rows selected besides those from the anchor to the cursor, and which those were.
     /// They count only while these stay the same.
     extra: Vec<usize>,
     extra_at: ((usize, usize), (usize, usize)),
+    /// The columns in the text when the view was read or last written back.
+    cols_in_text: Vec<ColId>,
     /// Whether the file is NEXUS, which can hold labels of columns.
     pub nexus: bool,
     pub(super) naming: Option<super::name_windows::NameEdit>,
     pub(super) labeling: Option<super::name_windows::LabelEdit>,
+    pub(super) window: Option<Window>,
+    pub(super) list: Option<CharacterList>,
+    pub look: Look,
+    /// Number of the genetic code.
+    pub code: u8,
+    /// The columns a window is about to keep; the others are shown in gray.
+    pub(super) preview: Option<Vec<bool>>,
+    /// Stop codons in each frame, for (edits, columns, code).
+    pub(super) frames: Option<((u64, usize, usize, u8), [matrix::Frame; 3])>,
+    /// The codons, and for each column which one it is in and where, for (edits, frame).
+    codons: Option<((u64, usize), Vec<[usize; 3]>, Vec<Option<(usize, u8)>>)>,
+    /// What differences are from, for (edits, look).
+    compared: Option<((u64, Reference), Vec<u8>)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -62,6 +82,8 @@ enum DragKind {
     Cols,
     /// Rows are being moved to before this one.
     Move(usize),
+    /// Columns are being moved to before this one.
+    MoveCols(usize),
 }
 
 const MAX_UNDO: usize = 200;
@@ -85,12 +107,22 @@ impl AlnView {
         let seq_type = aln.seq_type();
         AlnView {
             full_rows: aln.len(),
-            names_in_text: aln.names.clone(),
+            names_in_text: aln.names.iter().cloned().enumerate().collect(),
+            rows_in_text: (0..aln.len()).collect(),
             extra: Vec::new(),
             extra_at: ((0, 0), (0, 0)),
+            cols_in_text: Vec::new(),
             nexus: false,
             naming: None,
             labeling: None,
+            window: None,
+            list: None,
+            look: Look::default(),
+            code: 1,
+            preview: None,
+            frames: None,
+            codons: None,
+            compared: None,
             aln,
             seq_type,
             source_version: version,
@@ -182,16 +214,46 @@ impl AlnView {
     /// Names that are not yet changed in the text: the old and the new.
     pub fn renames(&self) -> Vec<(String, String)> {
         let pairs = self.aln.ids.iter().zip(&self.aln.names);
-        pairs.filter_map(|(&id, new)| self.names_in_text.get(id).filter(|old| *old != new).map(|old| (old.clone(), new.clone()))).collect()
+        pairs.filter_map(|(&id, new)| self.names_in_text.get(&id).filter(|old| *old != new).map(|old| (old.clone(), new.clone()))).collect()
     }
 
     /// After the names were written to the text.
     pub fn names_written(&mut self) {
-        for (&id, n) in self.aln.ids.iter().zip(&self.aln.names) {
-            if let Some(x) = self.names_in_text.get_mut(id) {
-                x.clone_from(n);
-            }
-        }
+        self.names_in_text.extend(self.aln.ids.iter().copied().zip(self.aln.names.iter().cloned()));
+        self.rows_in_text.clone_from(&self.aln.ids);
+    }
+
+    /// The taxa added here, and those that were added and written but are gone again.
+    pub fn new_taxa(&self) -> (Vec<String>, Vec<String>) {
+        let added = self.aln.ids.iter().zip(&self.aln.names).filter(|x| *x.0 >= NEW_ROW).map(|x| x.1.clone()).collect();
+        let gone = self.rows_in_text.iter().filter(|&&id| id >= NEW_ROW && !self.aln.ids.contains(&id)).filter_map(|id| self.names_in_text.get(id).cloned()).collect();
+        (added, gone)
+    }
+
+    /// Starts to tell columns apart, so that numbers of columns in a NEXUS file follow them.
+    pub fn track(&mut self) {
+        self.aln.track();
+        self.cols_in_text.clone_from(&self.aln.cols);
+    }
+
+    /// Where each column was in the text, None for new ones, and how many there were.
+    pub fn column_moves(&self) -> (Vec<Option<usize>>, usize) {
+        let at: std::collections::HashMap<usize, usize> = self.cols_in_text.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        let from = |c: &ColId| at.get(&c.id).or_else(|| at.get(&c.copy_of?)).copied();
+        ((0..self.aln.ncol()).map(|j| self.aln.cols.get(j).and_then(from)).collect(), self.cols_in_text.len())
+    }
+
+    /// Where each taxon was in the text, None for new ones, and how many there were.
+    pub fn row_moves(&self) -> (Vec<Option<usize>>, usize) {
+        let at: std::collections::HashMap<usize, usize> = self.rows_in_text.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        (self.aln.ids.iter().map(|id| at.get(id).copied()).collect(), self.rows_in_text.len())
+    }
+
+    /// After the columns were written to the text.
+    pub fn columns_written(&mut self) {
+        let n = self.aln.ncol();
+        self.aln.cols.resize_with(n, ColId::new);
+        self.cols_in_text.clone_from(&self.aln.cols);
     }
 
     /// Rows the user has picked out: whole selected rows, else every row.
@@ -211,10 +273,10 @@ impl AlnView {
 
     /// What undoes a change to these rows. One to all of them can move labels of columns.
     fn snap(&self, rows: &[usize]) -> Undo {
-        if rows.len() == self.aln.len() && !self.aln.labels.is_empty() {
+        if rows.len() == self.aln.len() && !(self.aln.labels.is_empty() && self.aln.cols.is_empty()) {
             return Undo::Full(Box::new(self.aln.clone()));
         }
-        Undo::Rows(rows.iter().map(|&r| (r, self.aln.seqs[r].clone())).collect())
+        Undo::Rows(rows.iter().map(|&r| (r, self.aln.seqs[r].clone(), self.aln.row(r))).collect())
     }
 
     pub(super) fn push_full(&mut self) {
@@ -241,7 +303,8 @@ impl AlnView {
         }
         self.aln.ids = (0..self.aln.len()).collect();
         self.full_rows = self.aln.len();
-        self.names_in_text = self.aln.names.clone();
+        self.names_in_text = self.aln.names.iter().cloned().enumerate().collect();
+        self.rows_in_text.clone_from(&self.aln.ids);
     }
 
     fn swap(&mut self, u: Undo) -> Undo {
@@ -250,9 +313,9 @@ impl AlnView {
         match u {
             Undo::Rows(rows) => Undo::Rows(
                 rows.into_iter()
-                    .map(|(r, s)| {
-                        let old = std::mem::replace(&mut self.aln.seqs[r], s);
-                        (r, old)
+                    .map(|(r, s, info)| {
+                        let (s, info) = edit::swap_row(&mut self.aln, r, s, info);
+                        (r, s, info)
                     })
                     .collect(),
             ),
@@ -279,7 +342,7 @@ impl AlnView {
         }
     }
 
-    fn clamp(&mut self) {
+    pub(super) fn clamp(&mut self) {
         let rmax = self.aln.len().saturating_sub(1);
         let cmax = self.aln.ncol().saturating_sub(1);
         self.cursor = (self.cursor.0.min(rmax), self.cursor.1.min(cmax));
@@ -291,6 +354,9 @@ impl AlnView {
         self.push_full();
         self.extra.clear();
         f(&mut self.aln);
+        // New rows are told apart too.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(NEW_ROW);
+        self.aln.ids.iter_mut().filter(|i| **i == usize::MAX).for_each(|i| *i = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         self.clamp();
     }
 
@@ -299,6 +365,21 @@ impl AlnView {
         self.push_rows(rows);
         for &r in rows {
             self.aln.seqs[r] = f(&self.aln.seqs[r]);
+        }
+    }
+
+    /// Applies a sequence operation that keeps lengths. Notes turn around with the cells.
+    pub fn apply(&mut self, rows: &[usize], op: crate::seq::ops::SeqOp) {
+        use crate::seq::ops::SeqOp;
+        self.edit_rows(rows, |s| op.apply(s));
+        if matches!(op, SeqOp::Reverse | SeqOp::ReverseComplement) {
+            for &r in rows {
+                let n = self.aln.seqs[r].len();
+                if let Some(i) = self.aln.rows.get_mut(r) {
+                    i.notes.iter_mut().filter(|x| x.0 < n).for_each(|x| x.0 = n - 1 - x.0);
+                    i.notes.sort_by_key(|x| x.0);
+                }
+            }
         }
     }
 
@@ -349,6 +430,19 @@ impl AlnView {
                 (n, None) => s += &format!(" · {}", n),
                 ("", Some(x)) => s += &format!(" · {}", x),
                 (n, Some(x)) => s += &format!(" · {}: {}", n, x),
+            }
+        }
+        if r0 == r1 && c0 == c1 {
+            if let Some(l) = self.aln.labels.get(c) {
+                if (1..=3).contains(&l.codon) {
+                    s += &format!(" · codon position {}", l.codon);
+                }
+                if l.excluded {
+                    s += " · column excluded";
+                }
+            }
+            if self.aln.row(r).excluded {
+                s += " · sequence excluded";
             }
         }
         let rows = self.selected_rows().len();
@@ -448,7 +542,9 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
     let pal = palette(ui.visuals().dark_mode);
     let m = metrics(ui, font_size);
     let cw = (m.char_w + 3.0).round();
-    let rh = m.line_h;
+    let coding = v.look.color != ColorBy::Residue || v.look.letters != Letters::Residues;
+    let both = v.look.letters == Letters::Both;
+    let rh = if both { (m.line_h * 1.75).round() } else { m.line_h };
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, Sense::hover());
 
@@ -460,7 +556,7 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
     let band = if letters > 0 { letters as f32 * small_w + 8.0 } else { 0.0 };
     // A line above them tells how to make them.
     let note = if v.nexus && v.aln.ncol() > 0 { small_w * 2.0 + 4.0 } else { 0.0 };
-    let ruler_h = rh + 4.0 + band + note;
+    let ruler_h = m.line_h + 4.0 + band + note;
     let names = Rect::from_min_max(Pos2::new(full.left(), full.top() + ruler_h), Pos2::new(full.left() + name_w, full.bottom() - SCROLLBAR));
     let ruler = Rect::from_min_max(Pos2::new(names.right(), full.top()), Pos2::new(full.right() - SCROLLBAR, full.top() + ruler_h));
     let cells = Rect::from_min_max(Pos2::new(names.right(), names.top()), Pos2::new(full.right() - SCROLLBAR, names.bottom()));
@@ -554,6 +650,26 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
             let c = col_at(v, p.x).min(last_col);
             if ruler_resp.double_clicked() && v.block() == (0, last_row, c, c) {
                 v.open_labels(c);
+            } else if ruler_resp.drag_started() && !shift && v.whole_columns() && {
+                // Columns that are selected are moved by dragging their numbers.
+                let from = ui.input(|i| i.pointer.press_origin()).map_or(c, |o| col_at(v, o.x).min(last_col));
+                let (_, _, c0, c1) = v.block();
+                from >= c0 && from <= c1
+            } {
+                v.drag = Some(DragKind::MoveCols(c));
+            } else if let (true, Some(DragKind::MoveCols(_))) = (ruler_resp.dragged(), v.drag) {
+                let x = ((p.x - cells.left()) / cw) as f64 + v.scroll_col;
+                v.drag = Some(DragKind::MoveCols(x.round().clamp(0.0, ncol as f64) as usize));
+                let past = if p.x < cells.left() { p.x - cells.left() } else { (p.x - cells.right()).max(0.0) };
+                if past != 0.0 {
+                    let most = (ncol as f64 + 1.0 - vis_cols).max(0.0);
+                    v.scroll_col = (v.scroll_col + (past / cw).clamp(-2.0, 2.0) as f64 * 0.3).clamp(0.0, most);
+                    ui.ctx().request_repaint();
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    v.drag = None;
+                }
             } else if ruler_resp.drag_started() || ruler_resp.clicked() {
                 if !shift {
                     v.anchor = (0, c);
@@ -568,12 +684,19 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
         }
     }
     if resp.drag_stopped() || name_resp.drag_stopped() || ruler_resp.drag_stopped() {
-        if let Some(DragKind::Move(gap)) = v.drag.take() {
-            let rows = v.selected_rows();
-            v.move_to(&rows, gap);
+        match v.drag.take() {
+            Some(DragKind::Move(gap)) => {
+                let rows = v.selected_rows();
+                v.move_to(&rows, gap);
+            }
+            Some(DragKind::MoveCols(gap)) => {
+                let (_, _, c0, c1) = v.block();
+                v.move_columns(c0, c1, gap);
+            }
+            _ => {}
         }
     }
-    if let (Some(p), true) = (ruler_resp.hover_pos(), v.nexus && ncol > 0) {
+    if let (Some(p), true) = (ruler_resp.hover_pos(), v.nexus && ncol > 0 && v.drag.is_none()) {
         let c = col_at(v, p.x);
         if c < ncol {
             ruler_resp.clone().on_hover_ui_at_pointer(|ui| {
@@ -584,6 +707,12 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
                 }
                 ui.weak("Double-click to label the columns");
             });
+        }
+    }
+
+    if let Some(p) = resp.hover_pos().filter(|_| nrow > 0 && v.aln.rows.iter().any(|r| !r.notes.is_empty())) {
+        if let Some(note) = v.note(row_at(v, p.y), col_at(v, p.x)) {
+            resp.clone().on_hover_text_at_pointer(note);
         }
     }
 
@@ -610,6 +739,8 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
             r.context_menu(|ui| context_menu(ui, v, actions));
         }
     }
+    // The menu can have taken rows or columns out, or added some.
+    let (nrow, ncol) = (v.aln.len(), v.aln.ncol());
 
     // Scrolling.
     if resp.hovered() || name_resp.hovered() || ruler_resp.hovered() {
@@ -656,6 +787,31 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
     let small = egui::FontId::monospace((font_size * 0.8).max(8.0));
 
     let picked = v.extra().to_vec();
+    if coding {
+        let key = (v.edits, v.look.frame);
+        if v.codons.as_ref().map_or(true, |c| c.0 != key) {
+            let of = matrix::codons(&v.aln.labels, ncol, v.look.frame);
+            let mut at = vec![None; ncol];
+            for (k, c) in of.iter().enumerate() {
+                (0..3).for_each(|p| at[c[p]] = Some((k, p as u8)));
+            }
+            v.codons = Some((key, of, at));
+        }
+    }
+    let code = genetic_code(v.code);
+    let reference = v.look.differences.clone();
+    if let Some(d) = &reference {
+        if v.compared.as_ref().map_or(true, |c| c.0 != (v.edits, d.clone())) {
+            let seq = match d {
+                Reference::Consensus => crate::seq::ops::consensus(&v.aln, false),
+                Reference::Sequence(n) => v.aln.names.iter().position(|x| x == n).map_or(Vec::new(), |r| v.aln.seqs[r].clone()),
+            };
+            v.compared = Some(((v.edits, d.clone()), seq));
+        }
+    }
+    let compared = reference.as_ref().and_then(|_| v.compared.as_ref()).map(|c| c.1.as_slice());
+    // Columns that are excluded, or about to be taken out by a window.
+    let out = |c: usize| v.aln.excluded(c) || v.preview.as_ref().map_or(false, |k| k.get(c) == Some(&false));
 
     // Ruler: labels, and a tick every 10 columns, numbered.
     for c in left..(left + nvc).min(ncol) {
@@ -663,8 +819,11 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
         if c >= c0 && c <= c1 && (r0 != r1 || c0 != c1) {
             p_ruler.rect_filled(Rect::from_min_size(Pos2::new(x, ruler.top()), Vec2::new(cw, ruler_h)), 0.0, pal.selection);
         }
+        if out(c) {
+            p_ruler.rect_filled(Rect::from_min_size(Pos2::new(x, ruler.top()), Vec2::new(cw, ruler_h)), 0.0, pal.gutter_text.gamma_multiply(0.35));
+        }
         if let Some(l) = v.aln.labels.get(c).filter(|l| !l.name.is_empty()) {
-            let name: String = if l.name.chars().count() > letters { l.name.chars().take(letters - 1).chain(['…']).collect() } else { l.name.clone() };
+            let name: String = if l.name.chars().count() > letters { l.name.chars().take(letters.saturating_sub(1)).chain(['…']).collect() } else { l.name.clone() };
             let g = p_ruler.layout_no_wrap(name, small.clone(), pal.header);
             let at = Pos2::new(x + (cw - g.size().y) / 2.0, ruler.top() + note + band - 2.0);
             p_ruler.add(egui::epaint::TextShape::new(at, g, pal.header).with_angle(-std::f32::consts::FRAC_PI_2));
@@ -690,30 +849,77 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
             p_names.rect_filled(name_rect, 0.0, pal.selection);
         }
         let name: String = v.aln.names[r].chars().take(longest).collect();
-        p_names.text(Pos2::new(names.left() + 6.0, y + rh / 2.0), Align2::LEFT_CENTER, name, m.font.clone(), pal.header);
+        let row_out = v.aln.rows.get(r).map_or(false, |x| x.excluded);
+        let at = p_names.text(Pos2::new(names.left() + 6.0, y + rh / 2.0), Align2::LEFT_CENTER, name, m.font.clone(), if row_out { pal.gutter_text } else { pal.header });
+        if row_out {
+            p_names.line_segment([at.left_center(), at.right_center()], (1.0, pal.gutter_text));
+        }
 
         // Cells.
         let seq = &v.aln.seqs[r];
-        let mut text = String::with_capacity(nvc);
-        let first = left;
+        // Not compared with itself.
+        let against = compared.filter(|_| !matches!(&reference, Some(Reference::Sequence(n)) if *n == v.aln.names[r]));
         for c in left..(left + nvc).min(ncol) {
-            let b = seq.get(c).copied();
+            let Some(b) = seq.get(c).copied() else { continue };
             let x = x_of(c);
-            if let (true, Some(b)) = (color, b) {
-                if let Some(bg) = residue_color(b, v.seq_type) {
-                    p_cells.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw, rh)), 0.0, bg);
+            let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cw, rh));
+            let mut ch = if b >= SET_BASE { '&' } else { b as char };
+            let codon = v.codons.as_ref().filter(|_| coding).and_then(|(_, of, at)| at.get(c).copied().flatten().map(|(k, p)| (matrix::amino_acid(seq, &of[k], code), p)));
+            let mut bg = match (v.look.color, codon) {
+                _ if !color => None,
+                (ColorBy::Residue, _) => residue_color(b, v.seq_type),
+                (ColorBy::CodonPosition, Some((_, p))) if !is_gap(b) => Some(codon_color(p)),
+                (ColorBy::AminoAcid, Some((aa, _))) if aa != b'-' => residue_color(aa, SeqType::Protein),
+                _ => None,
+            };
+            let mut stop = false;
+            if let Some((b'*', _)) = codon {
+                (bg, stop) = (Some(STOP), true);
+            }
+            let same = against.map_or(false, |a| a.get(c).map_or(false, |x| x.eq_ignore_ascii_case(&b)));
+            if same && !stop {
+                bg = None;
+            }
+            let gone = out(c) || row_out;
+            if gone {
+                bg = bg.map(|b| pal.bg.lerp_to_gamma(b, 0.2));
+            }
+            if let Some(bg) = bg {
+                p_cells.rect_filled(rect, 0.0, bg);
+            }
+            let ink = if gone {
+                pal.gutter_text
+            } else if stop {
+                egui::Color32::WHITE
+            } else if bg.is_some() {
+                pal.residue_text
+            } else if same {
+                pal.gutter_text
+            } else {
+                pal.text
+            };
+            if same && !is_gap(b) {
+                ch = '·';
+            }
+            let aa = codon.filter(|x| x.1 == 1).map(|x| x.0 as char);
+            match v.look.letters {
+                // The amino acid stands in the middle of its codon.
+                Letters::AminoAcids if codon.is_some() => ch = aa.unwrap_or(' '),
+                Letters::Both => {
+                    if let Some(aa) = aa.filter(|a| *a != '-') {
+                        p_cells.text(Pos2::new(x + cw / 2.0, y + rh * 0.24), Align2::CENTER_CENTER, aa, small.clone(), ink);
+                    }
                 }
+                _ => {}
             }
-            text.push(b.map(|b| if b >= SET_BASE { '&' } else { b as char }).unwrap_or(' '));
-        }
-        // Letters, one per cell, centred.
-        for (k, ch) in text.chars().enumerate() {
-            if ch == ' ' {
-                continue;
+            if ch != ' ' {
+                p_cells.text(Pos2::new(x + cw / 2.0, y + if both { rh * 0.68 } else { rh / 2.0 }), Align2::CENTER_CENTER, ch, m.font.clone(), ink);
             }
-            let x = x_of(first + k) + cw / 2.0;
-            let tc = if color && (ch == '&' || residue_color(ch as u8, v.seq_type).is_some()) { pal.residue_text } else { pal.text };
-            p_cells.text(Pos2::new(x, y + rh / 2.0), Align2::CENTER_CENTER, ch, m.font.clone(), tc);
+            if v.note(r, c).is_some() {
+                let k = (cw * 0.5).min(7.0);
+                let corner = [rect.right_top() - Vec2::new(k, 0.0), rect.right_top(), rect.right_top() + Vec2::new(0.0, k)];
+                p_cells.add(egui::Shape::convex_polygon(corner.to_vec(), STOP, egui::Stroke::NONE));
+            }
         }
     }
 
@@ -744,6 +950,12 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
                 over.rect(r, 4.0, pal.gutter_bg, egui::Stroke::new(1.0_f32, pal.gutter_text));
                 over.galley(r.min + Vec2::new(6.0, 3.0), g, pal.text);
             }
+        }
+        if let Some(DragKind::MoveCols(gap)) = v.drag {
+            let x = x_of(gap).clamp(cells.left() + 1.0, cells.right() - 1.0);
+            let line = egui::Stroke::new(2.5_f32, pal.cursor);
+            p_ruler.line_segment([Pos2::new(x, ruler.top()), Pos2::new(x, ruler.bottom())], line);
+            p_cells.line_segment([Pos2::new(x, cells.top()), Pos2::new(x, y_of(nrow).min(cells.bottom()))], line);
         }
         let cur = Rect::from_min_size(Pos2::new(x_of(v.cursor.1), y_of(v.cursor.0)), Vec2::new(cw, rh));
         let stroke = if focused { egui::Stroke::new(2.0_f32, pal.cursor) } else { egui::Stroke::new(1.0_f32, pal.gutter_text) };
@@ -776,6 +988,7 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
         }
     }
     super::name_windows::show(ui.ctx(), v);
+    super::matrix_windows::show(ui.ctx(), v);
 }
 
 fn autoscroll(v: &mut AlnView, p: Pos2, cells: Rect) {
@@ -869,6 +1082,14 @@ fn key_press(v: &mut AlnView, key: Key, m: Modifiers, page: usize) {
         Key::ArrowUp | Key::ArrowDown if m.command => {
             v.move_rows(key == Key::ArrowUp);
         }
+        // Ctrl/Cmd + left/right move whole columns that are selected.
+        Key::ArrowLeft | Key::ArrowRight if m.command && v.whole_columns() => {
+            if key == Key::ArrowRight {
+                v.move_columns(c0, c1, c1 + 2);
+            } else if c0 > 0 {
+                v.move_columns(c0, c1, c0 - 1);
+            }
+        }
         Key::ArrowLeft => moved = Some((r, c.saturating_sub(1))),
         Key::ArrowRight => moved = Some((r, (c + 1).min(last_col))),
         Key::ArrowUp => moved = Some((r.saturating_sub(1), c)),
@@ -915,6 +1136,10 @@ fn key_press(v: &mut AlnView, key: Key, m: Modifiers, page: usize) {
 /// The right-click menu of the alignment view.
 fn context_menu(ui: &mut Ui, v: &mut AlnView, actions: &mut Vec<Action>) {
     super::menu_style(ui, 0.0);
+    if v.aln.is_empty() {
+        ui.close_menu();
+        return;
+    }
     let (r0, r1, c0, _) = v.block();
     let whole_rows = v.whole_rows();
     let item = |ui: &mut Ui, label: &str, short: &str, enabled: bool| -> bool {
@@ -956,11 +1181,37 @@ fn context_menu(ui: &mut Ui, v: &mut AlnView, actions: &mut Vec<Action>) {
     if item(ui, "Delete selected columns", "", true) {
         v.delete_selected_columns();
     }
-    if item(ui, "Remove incomplete sequences…", "", true) {
-        actions.push(Action::Prune);
+    let (nexus, many) = (v.nexus, v.selected_rows().len() > 1);
+    let mut tool = None;
+    super::tool_rows(ui, &[("Recode states…", MatrixTool::Recode)], nexus, &mut tool);
+    super::menu(ui, "Columns", 290.0, |ui| {
+        super::tool_rows(ui, super::COLUMN_TOOLS, nexus, &mut tool);
+        if item(ui, "Label columns…", "Double-click ruler", nexus) {
+            v.open_labels(if whole_rows { 0 } else { c0 });
+        }
+    });
+    let note = if v.note(v.cursor.0, v.cursor.1).is_some() { "Edit note on this cell…" } else { "Note on this cell…" };
+    super::menu(ui, "Cells", 250.0, |ui| {
+        super::tool_rows(ui, super::CELL_TOOLS, nexus, &mut tool);
+        super::tool_rows(ui, &[(note, MatrixTool::Note)], nexus, &mut tool);
+    });
+    super::menu(ui, "Taxa", 250.0, |ui| {
+        super::tool_rows(ui, &[("Add taxa…", MatrixTool::AddTaxa)], nexus, &mut tool);
+        super::tool_rows(ui, &[("Exclude sequences", MatrixTool::ExcludeRows(true)), ("Include sequences", MatrixTool::ExcludeRows(false))], nexus, &mut tool);
+        ui.add_enabled_ui(many, |ui| super::tool_rows(ui, &[("Merge sequences…", MatrixTool::Merge)], nexus, &mut tool));
+        if item(ui, "Remove incomplete sequences…", "", true) {
+            actions.push(Action::Prune);
+        }
+    });
+    if let Some(t) = tool {
+        v.matrix_tool(t);
+        ui.close_menu();
     }
     ui.separator();
     let rows = v.selected_rows();
+    if rows.is_empty() {
+        return; // all were deleted just now
+    }
     if item(ui, "Rename sequence…", "Double-click name", rows.len() == 1) {
         v.start_rename();
     }
@@ -978,9 +1229,6 @@ fn context_menu(ui: &mut Ui, v: &mut AlnView, actions: &mut Vec<Action>) {
             }
         }
     });
-    if item(ui, "Label columns…", "Double-click ruler", v.nexus) {
-        v.open_labels(if whole_rows { 0 } else { c0 });
-    }
     ui.separator();
     if item(ui, "Move sequences up", "Ctrl+↑", rows[0] > 0) {
         v.move_rows(true);
@@ -999,7 +1247,7 @@ fn context_menu(ui: &mut Ui, v: &mut AlnView, actions: &mut Vec<Action>) {
             }
         }
     });
-    super::menu(ui, "Alignment", 240.0, |ui| {
+    super::menu(ui, "Matrix", 240.0, |ui| {
         if ui.button("Statistics").clicked() {
             actions.push(Action::AlnStats);
             ui.close_menu();
@@ -1087,7 +1335,7 @@ mod tests {
     #[test]
     fn labels_stay_with_their_columns() {
         let mut v = view("ab");
-        let label = |n: &str| Label { name: n.into(), states: vec!["no".into()] };
+        let label = |n: &str| Label { name: n.into(), states: vec!["no".into()], ..Default::default() };
         v.aln.labels = vec![label("w"), label("x"), label("y"), label("z")];
         let got = |v: &AlnView| v.aln.labels.iter().map(|l| if l.name.is_empty() { "-" } else { &l.name }).collect::<String>();
         assert!(v.status().ends_with(" · w: no"));

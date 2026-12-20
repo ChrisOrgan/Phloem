@@ -220,7 +220,7 @@ pub struct Absent {
 /// Tells which cells of `a` are missing data. '?' is always missing; N only in
 /// nucleotide data (in proteins it is asparagine, in morphology a state) and X only in
 /// nucleotide or protein data.
-fn missing_test(a: &Alignment) -> impl Fn(u8) -> bool {
+pub(super) fn missing_test(a: &Alignment) -> impl Fn(u8) -> bool {
     let t = a.seq_type();
     let declared = a.datatype.as_deref().unwrap_or("").to_ascii_uppercase();
     let nuc = t.is_nucleotide() || ["DNA", "RNA", "NUCLEOTIDE"].iter().any(|d| declared.contains(d));
@@ -359,6 +359,8 @@ pub enum AlnOp {
     PadWithGaps,
     /// Replaces whitespace and punctuation in names with underscores.
     SanitizeNames,
+    /// Removes the columns and sequences marked as excluded.
+    RemoveExcluded,
 }
 
 impl AlnOp {
@@ -386,6 +388,7 @@ impl AlnOp {
             AlnOp::RemoveDuplicates => "Remove duplicate sequences".into(),
             AlnOp::PadWithGaps => "Pad sequences to equal length".into(),
             AlnOp::SanitizeNames => "Make names safe for PHYLIP / Newick".into(),
+            AlnOp::RemoveExcluded => "Remove excluded columns and sequences".into(),
         }
     }
 
@@ -429,6 +432,14 @@ impl AlnOp {
                 a.pad();
                 format!("All sequences are now {} long", a.ncol())
             }
+            AlnOp::RemoveExcluded => {
+                let keep: Vec<usize> = (0..a.len()).filter(|&r| !a.row(r).excluded).collect();
+                let rows = a.len() - keep.len();
+                a.select_rows(&keep);
+                let out: Vec<bool> = a.labels.iter().map(|l| l.excluded).collect();
+                let s = keep_columns_idx(a, |i| out.get(i) != Some(&true));
+                format!("{}; removed {} sequences", s, rows)
+            }
             AlnOp::SanitizeNames => {
                 let mut changed = 0;
                 for n in &mut a.names {
@@ -455,20 +466,8 @@ fn keep_columns(a: &mut Alignment, keep: impl Fn(&[u8]) -> bool) -> String {
 
 fn keep_columns_idx(a: &mut Alignment, keep: impl Fn(usize) -> bool) -> String {
     let before = a.ncol();
-    a.pad();
-    let mut i = 0;
-    a.labels.retain(|_| {
-        i += 1;
-        keep(i - 1)
-    });
-    for s in &mut a.seqs {
-        let mut i = 0;
-        s.retain(|_| {
-            let k = keep(i);
-            i += 1;
-            k
-        });
-    }
+    let order: Vec<Option<usize>> = (0..before).filter(|&i| keep(i)).map(Some).collect();
+    super::edit::arrange(a, &order, b'-');
     format!("Removed {} of {} columns ({} left)", before - a.ncol(), before, a.ncol())
 }
 
@@ -476,41 +475,80 @@ fn keep_columns_idx(a: &mut Alignment, keep: impl Fn(usize) -> bool) -> String {
 /// Columns where gaps are the majority give '-'.
 pub fn consensus(a: &Alignment, iupac: bool) -> Vec<u8> {
     let nuc = a.seq_type().is_nucleotide();
-    (0..a.ncol())
-        .map(|i| {
-            let mut counts = [0usize; 256];
+    let of = |mut counts: [u32; 256]| {
+        counts[formats::SET_BASE as usize..].fill(0);
+        for b in b'a'..=b'z' {
+            counts[b.to_ascii_uppercase() as usize] += std::mem::take(&mut counts[b as usize]);
+        }
+        let gaps = counts[b'-' as usize] + counts[b'.' as usize];
+        counts[b'-' as usize] = 0;
+        counts[b'.' as usize] = 0;
+        let best = *counts.iter().max().unwrap();
+        if best == 0 || gaps > best {
+            return b'-';
+        }
+        let winners: Vec<u8> = (0..=255u8).filter(|&b| counts[b as usize] == best).collect();
+        match winners[..] {
+            [one] => one,
+            _ if nuc && iupac => iupac_from_bits(winners.iter().fold(0, |m, &b| m | iupac_bits(b))),
+            _ if nuc => b'N',
+            _ => b'X',
+        }
+    };
+    by_columns(a.ncol(), a.len(), |part| {
+        let mut out = Vec::with_capacity(part.len());
+        // Row by row within a few columns at a time, as the rows lie in memory.
+        for from in part.clone().step_by(128) {
+            let to = (from + 128).min(part.end);
+            let mut block = vec![[0u32; 256]; to - from];
             for s in &a.seqs {
-                let b = s.get(i).copied().unwrap_or(b'-');
-                if b < formats::SET_BASE {
-                    counts[b.to_ascii_uppercase() as usize] += 1;
-                }
+                let here = s.get(from..to.min(s.len())).unwrap_or(&[]);
+                here.iter().zip(&mut block).for_each(|(&b, n)| n[b as usize] += 1);
+                block[here.len()..].iter_mut().for_each(|n| n[b'-' as usize] += 1);
             }
-            let gaps = counts[b'-' as usize] + counts[b'.' as usize];
-            counts[b'-' as usize] = 0;
-            counts[b'.' as usize] = 0;
-            let best = *counts.iter().max().unwrap();
-            if best == 0 || gaps > best {
-                return b'-';
-            }
-            let winners: Vec<u8> = (0..=255u8).filter(|&b| counts[b as usize] == best).collect();
-            if winners.len() == 1 {
-                winners[0]
-            } else if nuc && iupac {
-                iupac_from_bits(winners.iter().fold(0, |m, &b| m | iupac_bits(b)))
-            } else {
-                if nuc {
-                    b'N'
-                } else {
-                    b'X'
-                }
-            }
-        })
-        .collect()
+            out.extend(block.into_iter().map(of));
+        }
+        out
+    })
+}
+
+/// Works out something for each column, with several threads if there are many cells.
+pub(super) fn by_columns<T: Send>(ncol: usize, rows: usize, f: impl Fn(std::ops::Range<usize>) -> Vec<T> + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16).min(ncol * rows.max(1) / 1_000_000).max(1);
+    if threads == 1 {
+        return f(0..ncol);
+    }
+    let (step, f) = (ncol.div_ceil(threads), &f);
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = (0..ncol).step_by(step).map(|a| s.spawn(move || f(a..(a + step).min(ncol)))).collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_consensus_is_that_of_its_parts() {
+        let mut seed = 3u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as usize
+        };
+        let mut a = Alignment::default();
+        for i in 0..150 {
+            let n = 15_001 + next() % 300;
+            a.push(i.to_string(), (0..n).map(|_| b"ACGTacgtNR-?.\x85"[next() % 14]).collect());
+        }
+        let whole = consensus(&a, true);
+        assert_eq!(whole.len(), a.ncol());
+        for c in [0, 1, 127, 128, 5000, 15_000, 15_200, whole.len() - 1] {
+            let mut one = Alignment { datatype: Some("DNA".into()), ..Default::default() };
+            a.seqs.iter().for_each(|s| one.push("x", vec![s.get(c).copied().unwrap_or(b'-')]));
+            assert_eq!(consensus(&one, true), [whole[c]], "{}", c);
+        }
+    }
 
     #[test]
     fn fasta_revcomp_keeps_layout() {

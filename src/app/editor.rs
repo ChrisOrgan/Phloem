@@ -716,6 +716,9 @@ pub fn metrics(ui: &Ui, size: f32) -> Metrics {
 
 /// Shows the editor for `doc` and handles its input.
 pub fn show(ui: &mut Ui, id: egui::Id, doc: &mut Document, st: &mut EditorState, hl: &Highlight, opt: Options, spell: Option<&Speller>, problems: &[Problem], actions: &mut Vec<Action>) {
+    // The text may have become shorter in the alignment view.
+    st.cursor = st.cursor.min(doc.len());
+    st.anchor = st.anchor.min(doc.len());
     let line_numbers = opt.line_numbers;
     let pal = palette(ui.visuals().dark_mode);
     let m = metrics(ui, opt.font_size);
@@ -1350,7 +1353,7 @@ fn context_menu(ui: &mut Ui, doc: &mut Document, st: &mut EditorState, hl: &High
     ui.add_enabled_ui(sel, |ui| super::menu(ui, "Change case", 0.0, |ui| case_menu(ui, actions)));
     ui.separator();
     if item(ui, "Find / replace…", "Ctrl+F", true) {
-        actions.push(Action::Find);
+        actions.push(Action::Find(super::find_files::Where::File));
     }
     if item(ui, "Go to line…", "Ctrl+G", true) {
         actions.push(Action::GoTo);

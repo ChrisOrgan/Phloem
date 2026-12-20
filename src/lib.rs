@@ -4,6 +4,7 @@ pub mod app;
 pub mod blast;
 pub mod cli;
 pub mod encoding;
+pub mod find_files;
 pub mod lint;
 pub mod programs;
 pub mod seq;
