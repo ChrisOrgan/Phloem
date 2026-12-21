@@ -206,7 +206,7 @@ impl PhloemApp {
         ui.add_space(6.0);
         ui.strong("Dictionaries");
         ui.checkbox(&mut o.english, "English (United States)");
-        ui.checkbox(&mut o.biology, "Genetics and phylogenetics terms");
+        ui.checkbox(&mut o.biology, "Biology: genetics, phylogenetics and taxon names");
         let mut gone = None;
         for (i, f) in o.files.iter().enumerate() {
             ui.horizontal(|ui| {

@@ -407,7 +407,7 @@ impl PhloemApp {
                 n += i.found.count;
                 self.spawn(format!("Replacing in {}", name), 1, move |_| {
                     let (bytes, n) = snap.replace_all_bytes(&re, &rep);
-                    JobOut::Replace { tab: id, version, start: 0, end: len, bytes, label: format!("{}: replaced {}", name, matches(n)), select: false }
+                    JobOut::Replace { tab: id, version, start: 0, end: len, bytes, label: format!("{}: replaced {}", name, matches(n)), select: false, alert: false }
                 });
             }
             changed.push(i.name);

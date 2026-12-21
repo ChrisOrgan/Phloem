@@ -22,8 +22,18 @@ enum Undo {
     Full(Box<Alignment>),
 }
 
+/// Copy, cut or paste chosen from a menu, done when the view is next drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Clip {
+    Copy,
+    Cut,
+    Paste,
+}
+
 pub struct AlnView {
     pub aln: Alignment,
+    /// From a menu: to do when the view is next drawn. Paste waits for the clipboard.
+    pub clip: Option<Clip>,
     pub seq_type: SeqType,
     /// Document version this alignment was read from or last written to.
     pub source_version: u64,
@@ -106,6 +116,7 @@ impl AlnView {
         }
         let seq_type = aln.seq_type();
         AlnView {
+            clip: None,
             full_rows: aln.len(),
             names_in_text: aln.names.iter().cloned().enumerate().collect(),
             rows_in_text: (0..aln.len()).collect(),
@@ -469,6 +480,88 @@ impl AlnView {
         out
     }
 
+    /// Copies the selected cells as FASTA, then removes them: the cells to their right move left.
+    pub fn cut_text(&mut self) -> String {
+        let text = self.copy_text();
+        self.delete_cells();
+        self.message = Some("Cut the selected cells. Undo puts them back".into());
+        text
+    }
+
+    /// Pastes residues, from FASTA (the names are left out) or from lines of residues, one
+    /// line for each sequence. They go before the cursor, or in place of the selected
+    /// cells, and the cells after them move right. One line goes into every selected
+    /// sequence; several go into as many sequences from the first selected one down.
+    pub fn paste(&mut self, text: &str) {
+        if self.aln.is_empty() {
+            return;
+        }
+        self.clamp();
+        let lines = clip_rows(text);
+        if lines.is_empty() {
+            self.message = Some("There are no residues to paste".into());
+            return;
+        }
+        // Read the cells first, so that nothing changes if one cannot be.
+        let nuc = self.seq_type.is_nucleotide();
+        let mut sets = Alignment { sets: self.aln.sets.clone(), ..Default::default() };
+        let mut cells: Vec<Vec<u8>> = Vec::new();
+        for l in &lines {
+            match clip_cells(&mut sets, l, nuc) {
+                Ok(c) => cells.push(c),
+                Err(e) => {
+                    self.message = Some(format!("Not pasted: {}", e));
+                    return;
+                }
+            }
+        }
+        if !self.nexus && sets.sets.len() > self.aln.sets.len() {
+            self.message = Some("Not pasted: only NEXUS files can hold several states in a cell, such as (01)".into());
+            return;
+        }
+        let (r0, r1, c0, c1) = self.block();
+        let selected = self.selected_rows();
+        let mut k = cells.len();
+        let mut left_out = 0;
+        let rows: Vec<usize> = if k == 1 {
+            selected.clone()
+        } else if selected.len() == 1 {
+            let end = (r0 + k).min(self.aln.len());
+            left_out = r0 + k - end;
+            (r0..end).collect()
+        } else if selected.len() == k {
+            selected.clone()
+        } else {
+            self.message = Some(format!("Not pasted: there are {} lines to paste and {} sequences selected. Select one sequence, or as many as there are lines", k, selected.len()));
+            return;
+        };
+        cells.truncate(rows.len().max(1));
+        k = k.min(cells.len());
+        let replace = r0 != r1 || c0 != c1 || selected.len() > 1;
+        let mut touched: Vec<usize> = rows.iter().chain(if replace { &selected[..] } else { &[] }).copied().collect();
+        touched.sort_unstable();
+        touched.dedup();
+        self.push_rows(&touched);
+        self.aln.sets = sets.sets;
+        if replace {
+            edit::delete_cells(&mut self.aln, &selected, c0, c1);
+        }
+        let width = cells.iter().map(Vec::len).max().unwrap_or(0);
+        edit::insert_gaps(&mut self.aln, &rows, c0, width);
+        for (i, &r) in rows.iter().enumerate() {
+            let line = &cells[if k == 1 { 0 } else { i }];
+            self.aln.seqs[r][c0..c0 + line.len()].copy_from_slice(line);
+        }
+        self.extra.clear();
+        self.anchor = (rows[0], c0);
+        self.cursor = (rows[rows.len() - 1], c0 + width.max(1) - 1);
+        self.reveal = true;
+        self.message = Some(match left_out {
+            0 => format!("Pasted {} × {} cells", rows.len(), width),
+            n => format!("Pasted {} × {} cells. {} lines did not fit below the last sequence", rows.len(), width, n),
+        });
+    }
+
     /// Selects `cell` unless it is already inside the selection (for right-clicks).
     fn select_for_menu(&mut self, cell: (usize, usize)) {
         let (r0, r1, c0, c1) = self.block();
@@ -575,6 +668,23 @@ pub fn show(ui: &mut Ui, id: egui::Id, v: &mut AlnView, font_size: f32, color: b
             resp.request_focus();
             ui.ctx().request_repaint();
         }
+    }
+    match v.clip {
+        Some(Clip::Copy) => {
+            ui.ctx().copy_text(v.copy_text());
+            v.clip = None;
+        }
+        Some(Clip::Cut) => {
+            ui.ctx().copy_text(v.cut_text());
+            v.clip = None;
+        }
+        Some(Clip::Paste) => {
+            // The clipboard comes back as one Paste event, taken below once the view has focus.
+            resp.request_focus();
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            v.clip = None;
+        }
+        None => {}
     }
     let focused = resp.has_focus();
     if focused {
@@ -1004,10 +1114,51 @@ fn autoscroll(v: &mut AlnView, p: Pos2, cells: Rect) {
     }
 }
 
+/// The sequences on the clipboard: from FASTA, or one on each line, without spaces.
+fn clip_rows(text: &str) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    if text.trim_start().starts_with('>') {
+        for l in text.lines() {
+            if l.starts_with('>') {
+                rows.push(String::new());
+            } else if let Some(r) = rows.last_mut() {
+                r.extend(l.chars().filter(|c| !c.is_whitespace()));
+            }
+        }
+    } else {
+        rows = text.lines().map(|l| l.chars().filter(|c| !c.is_whitespace()).collect()).collect();
+    }
+    rows.retain(|r| !r.is_empty());
+    rows
+}
+
+/// The cells of one pasted line. (01) and {01} are one cell each.
+fn clip_cells(a: &mut Alignment, line: &str, nuc: bool) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '(' | '{' => {
+                let close = if c == '(' { ')' } else { '}' };
+                let end = line[i..].find(close).ok_or_else(|| format!("“{}” is not closed", c))? + i;
+                out.push(crate::seq::matrix::parse_cell(a, &line[i..=end], nuc)?);
+                while chars.peek().map_or(false, |x| x.0 <= end) {
+                    chars.next();
+                }
+            }
+            c if c.is_ascii_alphanumeric() || "-?.*".contains(c) => out.push(c as u8),
+            c => return Err(format!("“{}” cannot go in a cell", c)),
+        }
+    }
+    Ok(out)
+}
+
 fn keys(ui: &Ui, v: &mut AlnView, page: usize) {
     let events = ui.input(|i| i.events.clone());
     for ev in events {
         match ev {
+            Event::Cut => ui.ctx().copy_text(v.cut_text()),
+            Event::Paste(t) => v.paste(&t),
             Event::Text(t) => {
                 for ch in t.chars() {
                     type_char(v, ch);
@@ -1149,8 +1300,14 @@ fn context_menu(ui: &mut Ui, v: &mut AlnView, actions: &mut Vec<Action>) {
         }
         clicked
     };
-    if item(ui, "Copy as FASTA", "Ctrl+C", true) {
+    if item(ui, "Cut", "Ctrl+X", true) {
+        ui.ctx().copy_text(v.cut_text());
+    }
+    if item(ui, "Copy", "Ctrl+C", true) {
         ui.ctx().copy_text(v.copy_text());
+    }
+    if item(ui, "Paste", "Ctrl+V", true) {
+        v.clip = Some(Clip::Paste);
     }
     if item(ui, "Select all", "Ctrl+A", true) {
         v.select_all();
@@ -1197,6 +1354,9 @@ fn context_menu(ui: &mut Ui, v: &mut AlnView, actions: &mut Vec<Action>) {
     });
     super::menu(ui, "Taxa", 250.0, |ui| {
         super::tool_rows(ui, &[("Add taxa…", MatrixTool::AddTaxa)], nexus, &mut tool);
+        if item(ui, "Check names with Open Tree…", "", true) {
+            actions.push(Action::CheckNames);
+        }
         super::tool_rows(ui, &[("Exclude sequences", MatrixTool::ExcludeRows(true)), ("Include sequences", MatrixTool::ExcludeRows(false))], nexus, &mut tool);
         ui.add_enabled_ui(many, |ui| super::tool_rows(ui, &[("Merge sequences…", MatrixTool::Merge)], nexus, &mut tool));
         if item(ui, "Remove incomplete sequences…", "", true) {
@@ -1288,6 +1448,54 @@ mod tests {
 
     fn names(v: &AlnView) -> String {
         v.aln.names.concat()
+    }
+
+    fn rows(v: &AlnView) -> Vec<String> {
+        v.aln.seqs.iter().map(|s| s.iter().map(|&b| v.aln.cell_text(b)).collect()).collect()
+    }
+
+    #[test]
+    fn cells_are_cut_and_pasted() {
+        let mut v = AlnView::new(Alignment::default(), 1);
+        for (n, s) in [("a", "ACGTAC"), ("b", "TTGGCC"), ("c", "AAAAAA")] {
+            v.aln.push(n, s.as_bytes().to_vec());
+        }
+        v.aln.ids = vec![0, 1, 2];
+        // Cut columns 2-3 of the first two rows: the rest moves left.
+        (v.anchor, v.cursor) = ((0, 1), (1, 2));
+        let cut = v.cut_text();
+        assert_eq!(cut, ">a\nCG\n>b\nTG\n");
+        assert_eq!(rows(&v)[..2], ["ATAC", "TGCC"]);
+        // Paste them back at the same place: the cells move right again.
+        (v.anchor, v.cursor) = ((0, 1), (0, 1));
+        v.paste(&cut);
+        assert_eq!(rows(&v), ["ACGTAC", "TTGGCC", "AAAAAA"]);
+        assert_eq!(v.block(), (0, 1, 1, 2));
+        // One line goes into every selected row, in place of the selection.
+        (v.anchor, v.cursor) = ((0, 0), (2, 0));
+        v.paste("gg\n");
+        assert_eq!(rows(&v), ["ggCGTAC", "ggTGGCC", "ggAAAAA"]);
+        // Lines of different length are filled with gaps; too many lines are cut off.
+        (v.anchor, v.cursor) = ((1, 6), (1, 6));
+        v.paste("AC\nT\nGGG");
+        assert_eq!(rows(&v)[1..], ["ggTGGCACC", "ggAAAAT-A"]);
+        assert!(v.message.as_deref().unwrap().contains("1 lines did not fit"));
+        // Nothing changes for what cannot go in a cell, or for rows that do not fit.
+        let before = rows(&v);
+        v.paste("AC#T");
+        (v.anchor, v.cursor) = ((0, 0), (1, 0));
+        v.paste("A\nC\nG");
+        assert_eq!(rows(&v), before);
+        assert!(v.message.as_deref().unwrap().contains("3 lines to paste and 2 sequences"));
+        (0..5).for_each(|_| v.undo());
+        assert_eq!(rows(&v), ["ACGTAC", "TTGGCC", "AAAAAA"]);
+        // Sets of states need NEXUS.
+        v.paste("(01)1");
+        assert!(v.message.as_deref().unwrap().contains("NEXUS"));
+        v.nexus = true;
+        (v.anchor, v.cursor) = ((2, 0), (2, 0));
+        v.paste("(01)1");
+        assert_eq!(rows(&v)[2], "(01)1AAAAAA");
     }
 
     #[test]

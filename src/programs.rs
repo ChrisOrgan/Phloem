@@ -571,6 +571,109 @@ pub fn align(a: &Alignment, kind: SeqType, program: &Program, how: Aligner, stop
     Ok((b, notes))
 }
 
+/// Profile alignment with Clustal Omega: aligns `add` to the rows of `a` not in `rows`,
+/// which keep their alignment (only columns of gaps are put between their columns).
+/// `rows` are rows of `a` to align again; `new` are sequences to add at the end, aligned
+/// as they are when `keep` and they are all as long. Returns `a` with `new` at the end.
+pub fn profile_align(a: &Alignment, rows: &[usize], new: Option<&Alignment>, keep: bool, kind: SeqType, program: &Program, stop: &AtomicBool) -> Result<(Alignment, Vec<String>), String> {
+    if let Some(e) = unsuitable(a, kind) {
+        return Err(e.into());
+    }
+    let tool = Tool::ClustalOmega;
+    let empty_row = |s: &[u8]| Row::new(s).residues.is_empty();
+    let profile: Vec<usize> = (0..a.len()).filter(|r| !rows.contains(r) && !empty_row(&a.seqs[*r])).collect();
+    if profile.is_empty() {
+        return Err("The others have no residues to align to".into());
+    }
+    // The sequences to add: (row in the result, name, cells).
+    let mut adding: Vec<(usize, Vec<u8>)> = rows.iter().map(|&r| (r, a.seqs[r].clone())).collect();
+    if let Some(n) = new {
+        adding.extend(n.seqs.iter().enumerate().map(|(i, s)| (a.len() + i, s.clone())));
+    }
+    let skipped = adding.iter().filter(|x| empty_row(&x.1)).count();
+    adding.retain(|x| !empty_row(&x.1));
+    if adding.is_empty() {
+        return Err("There are no residues to align".into());
+    }
+    let nuc = kind.is_nucleotide();
+    // The profile, without its columns of only gaps, which put Clustal Omega off.
+    let width = a.ncol();
+    let used: Vec<usize> = (0..width).filter(|&c| profile.iter().any(|&r| a.seqs[r].get(c).map_or(false, |&b| !is_gap(b)))).collect();
+    let mut p1 = Vec::new();
+    for &r in &profile {
+        p1.extend_from_slice(format!(">s{}\n", r).as_bytes());
+        p1.extend(used.iter().map(|&c| match a.seqs[r].get(c) {
+            Some(&b) if !is_gap(b) => plain(b, kind),
+            _ => b'-',
+        }));
+        p1.push(b'\n');
+    }
+    // Aligned new sequences are kept as they are when asked; one sequence is always given
+    // as a profile, as Clustal Omega aligns no fewer than two with -i.
+    let as_profile = adding.len() == 1 || (keep && new.is_some() && rows.is_empty() && new.map_or(false, |n| n.is_aligned()));
+    let mut p2 = Vec::new();
+    let add_rows: Vec<Row> = adding.iter().map(|(_, s)| if as_profile && adding.len() > 1 { Row { residues: s.iter().copied().filter(|&b| !is_gap(b)).collect(), missing: (false, false) } } else { Row::new(s) }).collect();
+    for ((r, s), row) in adding.iter().zip(&add_rows) {
+        p2.extend_from_slice(format!(">n{}\n", r).as_bytes());
+        if as_profile && adding.len() > 1 {
+            p2.extend(s.iter().map(|&b| if is_gap(b) { b'-' } else { plain(b, kind) }));
+        } else {
+            p2.extend(row.residues.iter().map(|&b| plain(b, kind)));
+        }
+        p2.push(b'\n');
+    }
+    let w = Work::new()?;
+    w.write("p1.fas", &p1)?;
+    w.write("p2.fas", &p2)?;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut c = program.command(tool);
+    c.args(["--profile1", "p1.fas", if as_profile { "--profile2" } else { "-i" }, "p2.fas", "-o", "out.fas", "--outfmt=fa", "--force", "-t", if nuc { "DNA" } else { "Protein" }]);
+    c.arg(format!("--threads={}", threads));
+    let log = run(c, tool.name(), &w, "", stop)?;
+    let Some(result) = w.read("out.fas") else { return Err(format!("{} made no alignment. It printed:\n{}", tool.name(), tail(&log))) };
+    let mut got = formats::parse_fasta(&result);
+    got.pad();
+    let width = got.ncol();
+    let mut b = a.clone();
+    if let Some(n) = new {
+        b.names.extend(n.names.iter().cloned());
+        b.seqs.extend(n.seqs.iter().cloned());
+    }
+    let mut done = vec![false; b.len()];
+    for (name, s) in got.names.iter().zip(&got.seqs) {
+        let id = name.split_whitespace().next().unwrap_or("");
+        let r = id.get(1..).and_then(|n| n.parse::<usize>().ok()).filter(|&r| r < b.len()).ok_or_else(|| format!("{} returned a sequence that was not sent ({})", tool.name(), name))?;
+        let row = if id.starts_with('s') {
+            // Profile rows keep every cell they had, '?' included.
+            Row { residues: a.seqs[r].iter().copied().filter(|&x| !is_gap(x)).collect(), missing: (false, false) }
+        } else {
+            let k = adding.iter().position(|x| x.0 == r).ok_or_else(|| format!("{} returned a sequence that was not sent ({})", tool.name(), name))?;
+            Row { residues: add_rows[k].residues.clone(), missing: add_rows[k].missing }
+        };
+        b.seqs[r] = row.gapped_like(s).ok_or_else(|| format!("{} returned a different sequence for {}, so nothing was changed", tool.name(), b.names[r]))?;
+        done[r] = true;
+    }
+    for r in 0..b.len() {
+        if !done[r] {
+            if profile.contains(&r) || adding.iter().any(|x| x.0 == r) {
+                return Err(format!("{} left out {}, so nothing was changed", tool.name(), b.names[r]));
+            }
+            let missing = Row::new(&b.seqs[r]).missing.0 || b.seqs[r].iter().any(|&x| x == b'?');
+            b.seqs[r] = vec![if missing { b'?' } else { b'-' }; width];
+        }
+    }
+    let mut notes = Vec::new();
+    if skipped > 0 {
+        notes.push(format!("{} without data {} not aligned and stayed empty.", count(skipped, "sequence"), if skipped == 1 { "was" } else { "were" }));
+    }
+    // Columns that held nothing in any sequence are gone.
+    let gone = (0..a.ncol()).filter(|&c| a.seqs.iter().all(|s| s.get(c).map_or(true, |&b| is_gap(b)))).count();
+    if gone > 0 {
+        notes.push(format!("{} with only gaps {} left out.", count(gone, "column"), if gone == 1 { "was" } else { "were" }));
+    }
+    Ok((b, notes))
+}
+
 fn count(n: usize, what: &str) -> String {
     format!("{} {}{}", n, what, if n == 1 { "" } else { "s" })
 }
@@ -1455,6 +1558,33 @@ mod tests {
         assert!(b.seqs[1].chunks(3).all(|c| c.iter().all(|b| *b == b'-') || !c.contains(&b'-')), "{:?}", b);
         assert!(b.seqs[2].starts_with(b"--GGCA") || b.seqs[2].starts_with(b"----GGCA"), "{:?}", String::from_utf8_lossy(&b.seqs[2]));
         assert!(align(&a, SeqType::Protein, &p, how, &stop).is_err());
+    }
+
+    #[test]
+    fn profile_alignment() {
+        let Some(p) = here(Tool::ClustalOmega) else { return };
+        let stop = AtomicBool::new(false);
+        let a = aln(&[("a", "ACGTAC--GTACGT"), ("b", "acgtacTTGTACGT"), ("c", "ACGAAC--GTACG?"), ("d", "ACG-TACGTTACGT"), ("e", "??????????????")]);
+        // The others keep their columns: only columns of gaps go between them.
+        let kept = |b: &Alignment, rows: &[usize]| {
+            let cols: Vec<usize> = (0..b.ncol()).filter(|&c| rows.iter().any(|&r| b.seqs[r][c] != b'-')).collect();
+            rows.iter().all(|&r| cols.iter().map(|&c| b.seqs[r][c]).collect::<Vec<u8>>() == a.seqs[r])
+        };
+        // One sequence aligned again.
+        let (b, notes) = profile_align(&a, &[3], None, false, SeqType::Dna, &p, &stop).unwrap();
+        assert!(b.is_aligned() && b.names == a.names && notes.is_empty(), "{:?} {:?}", b, notes);
+        assert!(kept(&b, &[0, 1, 2]), "{:?}", b);
+        assert_eq!(b.seqs[3].iter().filter(|&&x| x != b'-').count(), 13);
+        assert!(b.seqs[4].iter().all(|&x| x == b'?'));
+        // Two new ones from elsewhere, unaligned, then kept as aligned.
+        let new = aln(&[("n1", "ACGTACGTTACGT"), ("n2", "ACGAACGTACGA")]);
+        let (b, _) = profile_align(&a, &[], Some(&new), false, SeqType::Dna, &p, &stop).unwrap();
+        assert!(b.is_aligned() && b.len() == 7 && b.names[5] == "n1" && kept(&b, &[0, 1, 2, 3]), "{:?}", b);
+        let new = aln(&[("n1", "ACGTACGT-TACGT"), ("n2", "ACGAACGT-TACGA")]);
+        let (b, _) = profile_align(&a, &[], Some(&new), true, SeqType::Dna, &p, &stop).unwrap();
+        let both = |r: usize| b.seqs[r].iter().zip(&b.seqs[r + 1]).filter(|x| (*x.0 == b'-') != (*x.1 == b'-')).count();
+        assert!(b.len() == 7 && both(5) == 0, "{:?}", b);
+        assert!(profile_align(&a, &[0, 1, 2, 3, 4], None, false, SeqType::Dna, &p, &stop).is_err());
     }
 
     #[test]

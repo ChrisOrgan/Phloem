@@ -40,6 +40,13 @@ const GROUPS: &[(&str, &[Reference])] = &[
         ],
     ),
     (
+        "Taxon names (Matrix › Check names with Open Tree)",
+        &[
+            r("Open Tree of Life Taxonomy (OTT)", "Rees JA, Cranston K (2017) Automated assembly of a reference taxonomy for phylogenetic data synthesis. Biodiversity Data Journal 5: e12581.", "https://doi.org/10.3897/BDJ.5.e12581"),
+            r("Open Tree of Life", "Hinchliff CE, Smith SA, Allman JF, et al. (2015) Synthesis of phylogeny and taxonomy into a comprehensive tree of life. Proceedings of the National Academy of Sciences 112: 12764–12769.", "https://doi.org/10.1073/pnas.1423041112"),
+        ],
+    ),
+    (
         "Tree methods",
         &[
             r("Neighbor joining", "Saitou N, Nei M (1987) The neighbor-joining method: a new method for reconstructing phylogenetic trees. Molecular Biology and Evolution 4: 406–425.", "https://doi.org/10.1093/oxfordjournals.molbev.a040454"),

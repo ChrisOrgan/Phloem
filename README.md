@@ -24,7 +24,7 @@ and the known limitations.
 - Sort, reverse, trim, join and move lines; remove duplicate or empty ones
 - Change case, including snake_case, kebab-case, camelCase and PascalCase
 - Select and edit columns of text (Alt + drag)
-- Spell check with your own dictionaries
+- Spell check with over 60,000 taxonomic names and terms, plus your own dictionaries
 - Read and convert text encodings (UTF-8, UTF-16, Windows, ISO, Mac and others)
 - Syntax colors for sequence files, Newick, Markdown, R, Python, HTML, XML, CSV and TSV, in nine themes
 
@@ -53,11 +53,12 @@ and the known limitations.
 
 ### Analyze
 
-- Align sequences with Clustal Omega or PRANK, or DNA by its protein
+- Align sequences with Clustal Omega or PRANK, or DNA by its protein, and add sequences to an alignment by profile alignment
 - Make neighbor-joining trees with DecentTree, with bootstrap support
 - View trees as a phylogram, cladogram or unrooted tree; reroot them and export SVG or Newick
 - Search NCBI with BLAST and add the matches to the alignment
-- Sequence, read-quality and alignment statistics, distance matrices and consensus sequences
+- Check taxon names against the Open Tree of Life Taxonomy, finding misspellings and synonyms, and correct them
+- Sequence, read-quality and alignment statistics, a live alignment status window, distance matrices and consensus sequences
 
 ### Check and convert
 
@@ -65,7 +66,8 @@ and the known limitations.
 - Convert among FASTA, FASTQ, PHYLIP, NEXUS, Clustal and GenBank
 - Save each block of an interleaved NEXUS file as its own file
 
-BLAST searches send the sequence to NCBI. Once a day Phloem also asks GitHub whether there
+BLAST searches send the sequence to NCBI, and checking names sends the names of the
+sequences to Open Tree of Life. Once a day Phloem also asks GitHub whether there
 is a newer version, which can be turned off in the Help menu. Everything else stays on your
 computer.
 
@@ -148,6 +150,11 @@ Please also cite the programs and methods you used. Help › References has the 
 - **BLAST+, the version NCBI runs:** Camacho C, Coulouris G, Avagyan V, et al. (2009) BLAST+: architecture and applications. BMC Bioinformatics 10: 421. <https://doi.org/10.1186/1471-2105-10-421>
 - **megablast:** Zhang Z, Schwartz S, Wagner L, Miller W (2000) A greedy algorithm for aligning DNA sequences. Journal of Computational Biology 7: 203–214. <https://doi.org/10.1089/10665270050081478>
 - **blastp:** Altschul SF, Madden TL, Schäffer AA, et al. (1997) Gapped BLAST and PSI-BLAST: a new generation of protein database search programs. Nucleic Acids Research 25: 3389–3402. <https://doi.org/10.1093/nar/25.17.3389>
+
+### Taxon names
+
+- **Open Tree of Life Taxonomy (OTT):** Rees JA, Cranston K (2017) Automated assembly of a reference taxonomy for phylogenetic data synthesis. Biodiversity Data Journal 5: e12581. <https://doi.org/10.3897/BDJ.5.e12581>
+- **Open Tree of Life:** Hinchliff CE, Smith SA, Allman JF, et al. (2015) Synthesis of phylogeny and taxonomy into a comprehensive tree of life. Proceedings of the National Academy of Sciences 112: 12764–12769. <https://doi.org/10.1073/pnas.1423041112>
 
 ### Tree methods
 

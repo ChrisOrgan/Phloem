@@ -211,6 +211,141 @@ pub fn sequence_report(text: &Text, format: Format, title: &str, progress: &Atom
 }
 
 /// Site and composition statistics for an alignment.
+/// What an alignment holds and what may be wrong with it, for the status window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Summary {
+    pub seqs: usize,
+    pub cols: usize,
+    /// All rows as long as the longest.
+    pub aligned: bool,
+    /// Residues in the shortest and longest sequence, and the middle one.
+    pub shortest: usize,
+    pub longest: usize,
+    pub median: usize,
+    pub constant: usize,
+    pub variable: usize,
+    pub informative: usize,
+    /// Columns with only gaps or missing data.
+    pub empty_cols: usize,
+    /// Percent of cells.
+    pub gaps: f64,
+    pub missing: f64,
+    /// GC content of the residues, for nucleotides.
+    pub gc: Option<f64>,
+    /// Mean of the share of each column's residues that are its most common one.
+    pub identity: f64,
+    /// Rows without residues.
+    pub empty_seqs: Vec<usize>,
+    /// Rows with less than half the residues of the middle one.
+    pub short_seqs: Vec<usize>,
+    /// Groups of rows with the same name.
+    pub same_names: Vec<Vec<usize>>,
+    /// Groups of rows with the same residues, gaps left out.
+    pub same_seqs: Vec<Vec<usize>>,
+    pub excluded_seqs: usize,
+    pub excluded_cols: usize,
+}
+
+/// Counts of the kinds of columns.
+struct Sites {
+    constant: u64,
+    variable: u64,
+    informative: u64,
+    all_gap: u64,
+    gaps: u64,
+    missing: u64,
+    cells: u64,
+    counts: [u64; 256],
+    /// Sum over columns of the share of the most common residue.
+    identity: f64,
+}
+
+fn sites(a: &Alignment) -> Sites {
+    let nuc = a.seq_type().is_nucleotide();
+    let mut s = Sites { constant: 0, variable: 0, informative: 0, all_gap: 0, gaps: 0, missing: 0, cells: 0, counts: [0; 256], identity: 0.0 };
+    for c in 0..a.ncol() {
+        let mut col = [0u32; 256];
+        let mut residues = 0u32;
+        for q in &a.seqs {
+            let b = q.get(c).copied().unwrap_or(b'-').to_ascii_uppercase();
+            s.cells += 1;
+            if is_gap(b) {
+                s.gaps += 1;
+            } else if is_missing(b) {
+                s.missing += 1;
+            } else {
+                s.counts[b.min(0x80) as usize] += 1;
+                residues += 1;
+                // Ambiguous nucleotides do not count as states of their own.
+                if b < 0x80 && (!nuc || b.is_ascii_digit() || matches!(b, b'A' | b'C' | b'G' | b'T' | b'U')) {
+                    col[if b == b'U' { b'T' } else { b } as usize] += 1;
+                }
+            }
+        }
+        let states = col.iter().filter(|&&k| k > 0).count();
+        let shared = col.iter().filter(|&&k| k >= 2).count();
+        match states {
+            0 => s.all_gap += 1,
+            1 => s.constant += 1,
+            _ => s.variable += 1,
+        }
+        if shared >= 2 {
+            s.informative += 1;
+        }
+        if residues > 1 {
+            s.identity += *col.iter().max().unwrap() as f64 / residues as f64;
+        }
+    }
+    s
+}
+
+/// Rows that share a key, in groups of two or more.
+fn groups<K: std::hash::Hash + Eq>(keys: impl Iterator<Item = (usize, K)>) -> Vec<Vec<usize>> {
+    let mut by: std::collections::HashMap<K, Vec<usize>> = Default::default();
+    for (r, k) in keys {
+        by.entry(k).or_default().push(r);
+    }
+    let mut out: Vec<Vec<usize>> = by.into_values().filter(|g| g.len() > 1).collect();
+    out.sort();
+    out
+}
+
+pub fn summary(a: &Alignment) -> Summary {
+    let s = sites(a);
+    let ncol = a.ncol();
+    let residues = |q: &Vec<u8>| q.iter().filter(|&&b| !is_gap(b) && !is_missing(b)).count();
+    let lengths: Vec<usize> = a.seqs.iter().map(residues).collect();
+    let mut sorted = lengths.clone();
+    sorted.sort_unstable();
+    let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0);
+    let nuc = a.seq_type().is_nucleotide();
+    let all: u64 = s.counts.iter().sum();
+    let gc = s.counts[b'G' as usize] + s.counts[b'C' as usize] + s.counts[b'S' as usize];
+    let measured = (s.constant + s.variable) as f64;
+    Summary {
+        seqs: a.len(),
+        cols: ncol,
+        aligned: a.is_aligned(),
+        shortest: sorted.first().copied().unwrap_or(0),
+        longest: sorted.last().copied().unwrap_or(0),
+        median,
+        constant: s.constant as usize,
+        variable: s.variable as usize,
+        informative: s.informative as usize,
+        empty_cols: s.all_gap as usize,
+        gaps: pct(s.gaps, s.cells),
+        missing: pct(s.missing, s.cells),
+        gc: (nuc && all > 0).then(|| pct(gc, all)),
+        identity: if measured > 0.0 { 100.0 * s.identity / measured } else { 0.0 },
+        empty_seqs: (0..a.len()).filter(|&r| lengths[r] == 0).collect(),
+        short_seqs: (0..a.len()).filter(|&r| lengths[r] > 0 && lengths[r] * 2 < median).collect(),
+        same_names: groups(a.names.iter().enumerate().map(|(r, n)| (r, n.as_str()))),
+        same_seqs: groups(a.seqs.iter().enumerate().filter(|(r, _)| lengths[*r] > 0).map(|(r, q)| (r, q.iter().filter(|&&b| !is_gap(b)).map(u8::to_ascii_uppercase).collect::<Vec<u8>>()))),
+        excluded_seqs: (0..a.len()).filter(|&r| a.row(r).excluded).count(),
+        excluded_cols: (0..ncol).filter(|&c| a.excluded(c)).count(),
+    }
+}
+
 pub fn alignment_report(a: &Alignment, title: &str) -> String {
     let mut out = String::new();
     let st = a.seq_type();
@@ -224,38 +359,7 @@ pub fn alignment_report(a: &Alignment, title: &str) -> String {
     row(&mut out, "Data type", a.datatype.clone().unwrap_or_else(|| st.nexus_name().to_string()));
     row(&mut out, "Aligned (equal lengths)", if a.is_aligned() { "yes".into() } else { "no — shorter rows count as gaps".into() });
 
-    let (mut gaps, mut missing, mut cells) = (0u64, 0u64, 0u64);
-    let (mut constant, mut variable, mut informative, mut all_gap) = (0u64, 0u64, 0u64, 0u64);
-    let mut counts = [0u64; 256];
-    let nuc = st.is_nucleotide();
-    for c in 0..ncol {
-        let mut col = [0u32; 256];
-        for s in &a.seqs {
-            let b = s.get(c).copied().unwrap_or(b'-').to_ascii_uppercase();
-            cells += 1;
-            if is_gap(b) {
-                gaps += 1;
-            } else if is_missing(b) {
-                missing += 1;
-            } else {
-                counts[b.min(0x80) as usize] += 1;
-                // Ambiguous nucleotides do not count as states of their own.
-                if b < 0x80 && (!nuc || b.is_ascii_digit() || matches!(b, b'A' | b'C' | b'G' | b'T' | b'U')) {
-                    col[if b == b'U' { b'T' } else { b } as usize] += 1;
-                }
-            }
-        }
-        let states = col.iter().filter(|&&k| k > 0).count();
-        let shared = col.iter().filter(|&&k| k >= 2).count();
-        match states {
-            0 => all_gap += 1,
-            1 => constant += 1,
-            _ => variable += 1,
-        }
-        if shared >= 2 {
-            informative += 1;
-        }
-    }
+    let Sites { constant, variable, informative, all_gap, gaps, missing, cells, counts, .. } = sites(a);
     row(&mut out, "Constant sites", format!("{} ({:.2}%)", thousands(constant), pct(constant, ncol as u64)));
     row(&mut out, "Variable sites", format!("{} ({:.2}%)", thousands(variable), pct(variable, ncol as u64)));
     row(&mut out, "Parsimony-informative", format!("{} ({:.2}%)", thousands(informative), pct(informative, ncol as u64)));
@@ -376,6 +480,23 @@ pub fn distance_report(a: &Alignment, kind: Distance) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alignment_summary() {
+        let mut a = Alignment::default();
+        for (n, s) in [("a", "ACGTAC"), ("b", "ACGTA-"), ("a", "ACCTAA"), ("d", "--GTAC"), ("e", "??????"), ("f", "A-----"), ("g", "AC-GTA")] {
+            a.push(n, s.as_bytes().to_vec());
+        }
+        let s = summary(&a);
+        assert_eq!((s.seqs, s.cols, s.aligned), (7, 6, true));
+        assert_eq!((s.shortest, s.longest, s.median), (0, 6, 5));
+        assert_eq!(s.empty_seqs, [4]);
+        assert_eq!(s.short_seqs, [5]);
+        assert_eq!(s.same_names, [vec![0, 2]]);
+        assert_eq!(s.same_seqs, [vec![1, 6]]);
+        assert_eq!((s.constant, s.variable, s.informative, s.empty_cols), (2, 4, 1, 0));
+        assert!(s.gc.unwrap() > 40.0 && s.identity > 70.0 && s.identity < 100.0, "{:?}", s);
+    }
 
     #[test]
     fn fasta_stats() {

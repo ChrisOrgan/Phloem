@@ -16,6 +16,14 @@ use crate::seq::formats::{self, Alignment, Format};
 /// What the windows hold. The choices are kept while Phloem is open.
 pub struct Programs {
     pub align_open: bool,
+    /// Profile alignment: aligns some sequences to the others, which keep their alignment.
+    pub profile_open: bool,
+    /// Sequences from a file to add, rather than the selected ones to align again.
+    from_file: bool,
+    /// The file and the sequences in it, or why they could not be read.
+    file: Option<(String, Result<Alignment, String>)>,
+    /// Keep the alignment of the sequences from the file.
+    keep_theirs: bool,
     pub tree_open: bool,
     prank: bool,
     iterations: u32,
@@ -44,6 +52,10 @@ impl Default for Programs {
     fn default() -> Self {
         Programs {
             align_open: false,
+            profile_open: false,
+            from_file: false,
+            file: None,
+            keep_theirs: true,
             tree_open: false,
             prank: false,
             iterations: 0,
@@ -80,12 +92,18 @@ pub struct Aligned {
     title: String,
     program: &'static str,
     notes: Vec<String>,
+    /// For a profile alignment: how many sequences were aligned to the others.
+    profile: Option<usize>,
 }
 
 impl Programs {
     /// Looks for the programs again when a window is opened.
     pub fn open_align(&mut self) {
         (self.align_open, self.found, self.selected) = (true, None, false);
+    }
+
+    pub fn open_profile(&mut self) {
+        (self.profile_open, self.found) = (true, None);
     }
 
     pub fn open_tree(&mut self) {
@@ -137,6 +155,41 @@ impl Programs {
     }
 }
 
+fn plural(n: usize, what: &str) -> String {
+    format!("{} {}{}", n, what, if n == 1 { "" } else { "s" })
+}
+
+/// Sequences from a file, to add to an alignment: names already there get a number.
+fn read_sequences(path: &Path, have: &[String], kind: SeqType) -> Result<Alignment, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    let format = formats::detect(&bytes[..bytes.len().min(4096)], ext.as_deref());
+    let mut a = formats::parse(&bytes, format).map_err(|e| e.to_string())?;
+    if a.is_empty() {
+        return Err("no sequences found".into());
+    }
+    let theirs = a.seq_type();
+    if theirs.is_nucleotide() != kind.is_nucleotide() || theirs == SeqType::Standard {
+        return Err(format!("these are {}, not {}", theirs.nexus_name().to_lowercase(), kind.nexus_name().to_lowercase()));
+    }
+    let mut used: std::collections::HashSet<String> = have.iter().cloned().collect();
+    for n in a.names.iter_mut() {
+        if !used.insert(n.clone()) {
+            let mut k = 2;
+            while used.contains(&format!("{}_{}", n, k)) {
+                k += 1;
+            }
+            *n = format!("{}_{}", n, k);
+            used.insert(n.clone());
+        }
+    }
+    a.ids.clear();
+    a.rows.clear();
+    a.labels.clear();
+    a.cols.clear();
+    Ok(a)
+}
+
 /// A remark when a NEXUS file gives column numbers that a new alignment moved.
 fn columns_note(t: &Tab, old: usize, new: usize) -> Option<String> {
     let sets = regex::bytes::Regex::new(r"(?i)\b(charset|exset|typeset|wtset|ctype|codonposset|charpartition)\b").unwrap();
@@ -151,7 +204,7 @@ impl PhloemApp {
     }
 
     /// The same, with a bar that shows how many of `total` steps are done.
-    fn spawn_counted(&mut self, label: String, total: usize, f: impl FnOnce(&AtomicBool, &AtomicUsize) -> JobOut + Send + 'static) {
+    pub(super) fn spawn_counted(&mut self, label: String, total: usize, f: impl FnOnce(&AtomicBool, &AtomicUsize) -> JobOut + Send + 'static) {
         let (tx, rx) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicUsize::new(0));
@@ -256,6 +309,60 @@ impl PhloemApp {
         }
 
         let p = &mut self.programs;
+        let mut profile = None;
+        let mut open = p.profile_open;
+        if open {
+            egui::Window::new("Profile alignment (Clustal Omega)").open(&mut open).collapsible(false).resizable(false).default_width(430.0).show(ctx, |ui| {
+                if let Some(e) = unsuitable {
+                    ui.label(e);
+                    return;
+                }
+                ui.label("Aligns sequences to the alignment as it is. The others keep their alignment: only columns of gaps are put between their columns.");
+                let found = p.location(ui, &mut self.settings.programs, Tool::ClustalOmega, false);
+                ui.separator();
+                let others = all - picked.len();
+                ui.radio_value(&mut p.from_file, false, format!("Align the {} again, to the other {}", if picked.len() == 1 { "selected sequence".to_string() } else { format!("{} selected sequences", picked.len()) }, others));
+                ui.radio_value(&mut p.from_file, true, "Add sequences from a file");
+                let mut ready = !p.from_file && others > 0;
+                if p.from_file {
+                    ui.indent("file", |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Choose a file…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().set_title("Sequences to add").pick_file() {
+                                    let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                                    p.file = Some((name, read_sequences(&path, &v.aln.names, kind)));
+                                }
+                            }
+                            match &p.file {
+                                Some((name, Ok(a))) => {
+                                    ui.label(format!("{}: {} sequence{}", name, a.len(), if a.len() == 1 { "" } else { "s" }));
+                                }
+                                Some((name, Err(e))) => {
+                                    ui.colored_label(ui.visuals().warn_fg_color, format!("{}: {}", name, e));
+                                }
+                                None => {}
+                            }
+                        });
+                        if let Some((_, Ok(a))) = &p.file {
+                            ready = true;
+                            let aligned = a.len() > 1 && a.is_aligned() && a.seqs.iter().any(|s| s.iter().any(|&b| crate::seq::alphabet::is_gap(b)));
+                            ui.add_enabled(aligned, egui::Checkbox::new(&mut p.keep_theirs, "Keep their own alignment")).on_hover_text("For sequences already aligned with each other: the two alignments are aligned as they are");
+                        }
+                    });
+                }
+                if !p.from_file && others == 0 {
+                    ui.label(RichText::new("Leave some sequences unselected: they are what the selected ones are aligned to.").weak().small());
+                }
+                ui.label(RichText::new("The result replaces the alignment here. Undo brings it back.").weak().small());
+                ui.add_space(4.0);
+                if ui.add_enabled(found.is_some() && ready, egui::Button::new("Align")).clicked() {
+                    profile = found;
+                }
+            });
+            self.programs.profile_open = open && profile.is_none();
+        }
+
+        let p = &mut self.programs;
         let mut tree = None;
         let mut open = p.tree_open;
         if open {
@@ -350,6 +457,9 @@ impl PhloemApp {
         if let Some(program) = tree {
             self.run_tree(program);
         }
+        if let Some(program) = profile {
+            self.run_profile(program);
+        }
     }
 
     /// The sequences a window works on, the tab's name without its extension and, in a
@@ -388,7 +498,31 @@ impl PhloemApp {
         let new_tab = p.new_tab || p.selected;
         let title = format!("{}_{}.fasta", stem, if p.prank { "prank" } else { "clustalo" });
         self.spawn_program(format!("{}: aligning {} sequences", name, a.len()), move |stop| match programs::align(&a, kind, &program, how, stop) {
-            Ok((result, notes)) => JobOut::Aligned(Box::new(Aligned { tab, from: a, block, result, new_tab, by_protein: matches!(how, Aligner::ClustalOmega { protein: Some(_), .. }), title, program: name, notes })),
+            Ok((result, notes)) => JobOut::Aligned(Box::new(Aligned { tab, from: a, block, result, new_tab, by_protein: matches!(how, Aligner::ClustalOmega { protein: Some(_), .. }), title, program: name, notes, profile: None })),
+            Err(e) => JobOut::Saved { title: "The sequences were not aligned".into(), notes: vec![e] },
+        });
+    }
+
+    fn run_profile(&mut self, program: Program) {
+        let t = &self.tabs[self.active];
+        let Some(v) = t.aln.as_ref() else { return };
+        let (tab, kind, block) = (t.id, v.seq_type, v.block.as_ref().map(|b| b.index));
+        let a = v.aln.clone();
+        let p = &self.programs;
+        let (rows, new) = if p.from_file {
+            match &p.file {
+                Some((_, Ok(n))) => (Vec::new(), Some(n.clone())),
+                _ => return,
+            }
+        } else {
+            (v.selected_rows(), None)
+        };
+        let keep = p.keep_theirs;
+        let n = rows.len() + new.as_ref().map_or(0, Alignment::len);
+        let stem = Path::new(&t.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let title = format!("{}_profile.fasta", stem);
+        self.spawn_program(format!("Clustal Omega: aligning {} sequences to the others", n), move |stop| match programs::profile_align(&a, &rows, new.as_ref(), keep, kind, &program, stop) {
+            Ok((result, notes)) => JobOut::Aligned(Box::new(Aligned { tab, from: a, block, result, new_tab: false, by_protein: false, title, program: Tool::ClustalOmega.name(), notes, profile: Some(n) })),
             Err(e) => JobOut::Saved { title: "The sequences were not aligned".into(), notes: vec![e] },
         });
     }
@@ -445,13 +579,23 @@ impl PhloemApp {
             if let Some(t) = same {
                 let old = r.from.ncol();
                 let v = t.aln.as_mut().unwrap();
+                // Sequences added at the end by a profile alignment.
+                let here = r.from.len();
+                let mut seqs = r.result.seqs;
+                let added = seqs.split_off(here.min(seqs.len()));
+                let added_names = r.result.names[here.min(r.result.names.len())..].to_vec();
                 // What is known of the columns goes to where their residues are now.
-                let order = edit::follow(&v.aln, &r.result.seqs);
+                let order = edit::follow(&v.aln, &seqs);
                 let codons = &r.result.labels;
                 let by_protein = codons.iter().any(|l| (1..=3).contains(&l.codon)) && codons.len() == width && r.by_protein;
                 v.edit_all(|a| {
                     let coding = a.labels.iter().any(|l| (1..=3).contains(&l.codon));
-                    edit::moved_columns(a, r.result.seqs, &order);
+                    edit::moved_columns(a, seqs, &order);
+                    if !added.is_empty() {
+                        edit::add_rows(a, here, &added_names, b'-');
+                        a.seqs.truncate(here);
+                        a.seqs.extend(added);
+                    }
                     if coding && by_protein {
                         a.labels.resize(width, Default::default());
                         a.labels.iter_mut().zip(codons).for_each(|(l, c)| l.codon = c.codon);
@@ -461,10 +605,18 @@ impl PhloemApp {
                     v.look.frame = codons.iter().position(|l| l.codon == 1).unwrap_or(0);
                 }
                 v.goto((v.cursor.0, 0));
+                if n > here {
+                    v.pick(&(here..n).collect::<Vec<_>>());
+                }
                 if t.view != View::Alignment {
                     t.sync_to_text();
                 }
-                self.status = format!("{} aligned {} sequences: {} columns, {} before", r.program, n, width, old);
+                self.status = match r.profile {
+                    Some(_) if n > here => format!("{} added {} to the alignment: {} columns, {} before", r.program, plural(n - here, "sequence"), width, old),
+                    Some(k) => format!("{} aligned {} to the others: {} columns, {} before", r.program, plural(k, "sequence"), width, old),
+                    None => format!("{} aligned {} sequences: {} columns, {} before", r.program, n, width, old),
+                };
+
                 notes.extend(columns_note(t, old, width));
                 self.notes = (!notes.is_empty()).then(|| (format!("{} alignment", r.program), notes));
                 return;

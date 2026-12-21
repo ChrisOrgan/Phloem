@@ -304,9 +304,15 @@ mod tests {
 
     #[test]
     fn biology_list_adds_to_english() {
-        let (s, _) = Speller::load(&Options { biology: false, ..Default::default() }, None);
-        let known: Vec<&str> = BIOLOGY.lines().filter(|l| !l.starts_with('#') && s.is_right(l)).collect();
-        assert!(known.is_empty(), "already in the English dictionary: {}", known.join(" "));
+        // Some names of taxa, such as Gorilla and Iris, are English words too; that is fine.
+        let (english, _) = Speller::load(&Options { biology: false, ..Default::default() }, None);
+        let (both, _) = Speller::load(&Options::default(), None);
+        let words: Vec<&str> = BIOLOGY.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).collect();
+        assert!(words.len() > 60_000);
+        let new = words.iter().filter(|w| !english.is_right(w)).count();
+        assert!(new * 10 > words.len() * 9, "most words are new to English: {} of {}", new, words.len());
+        assert!(words.iter().all(|w| both.is_right(w)));
+        assert!(!english.is_right("Abditibacteriales") && both.is_right("Abditibacteriales"));
     }
 
     #[test]

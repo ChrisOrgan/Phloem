@@ -12,6 +12,8 @@ mod lines;
 mod matrix_windows;
 mod name_windows;
 mod nexus_window;
+mod ott_window;
+mod status_window;
 mod print;
 mod program_windows;
 mod references;
@@ -165,6 +167,8 @@ pub struct Tab {
     doc: Document,
     format: Format,
     seq_type: SeqType,
+    /// Whether the status bar names the kind of sequences: not for text that is no sequences.
+    sequences: bool,
     hl: Highlight,
     hl_version: Option<u64>,
     editor: EditorState,
@@ -189,6 +193,7 @@ impl Tab {
             doc,
             format: Format::Plain,
             seq_type: SeqType::Dna,
+            sequences: false,
             hl: Highlight::default(),
             hl_version: None,
             editor: EditorState::default(),
@@ -217,6 +222,8 @@ impl Tab {
 
     fn detect_seq_type(&mut self, head: &[u8]) {
         let lines: Vec<&[u8]> = head.split(|&b| b == b'\n').collect();
+        // Text, notes and code name no kind of sequence.
+        self.sequences = !self.format.is_code() && !matches!(self.format, Format::Newick | Format::Plain);
         self.seq_type = match self.format {
             Format::Fastq => guess_type(lines.iter().skip(1).step_by(4).copied()),
             Format::Fasta | Format::Plain => guess_type(lines.iter().filter(|l| !l.starts_with(b">")).copied()),
@@ -271,7 +278,7 @@ impl Tab {
             None => (doc.line_of(a), doc.line_of(a)),
         };
         let (first, count) = (l0, l1 - l0 + 1);
-        let nothing = Ok(format!("{}: nothing to do", op.label()));
+        let nothing = Ok(if op == LineOp::RemoveDuplicates { format!("No duplicate lines were found in {}.", plural_lines(count)) } else { format!("{}: nothing to do", op.label()) });
         match op {
             LineOp::Join if l0 == l1 => l1 += 1,
             LineOp::MoveUp if l0 == 0 => return nothing,
@@ -327,7 +334,8 @@ impl Tab {
         }
         st.reveal = Some(false);
         Ok(match op {
-            LineOp::RemoveDuplicates | LineOp::RemoveEmpty => format!("{}: {} removed", op.label(), stats::thousands(removed as u64)),
+            LineOp::RemoveDuplicates => duplicates_removed(&src, &out),
+            LineOp::RemoveEmpty => format!("{}: {} removed", op.label(), stats::thousands(removed as u64)),
             _ if count == 1 => op.label().to_string(),
             _ => format!("{}: {} lines", op.label(), stats::thousands(count as u64)),
         })
@@ -610,6 +618,22 @@ impl Tab {
 }
 
 /// A change to `start..end` of the text that is too big for the interface thread.
+/// "3 lines", "1 line".
+fn plural_lines(n: usize) -> String {
+    format!("{} line{}", stats::thousands(n as u64), if n == 1 { "" } else { "s" })
+}
+
+/// What Remove duplicate lines did, from the lines before and after.
+fn duplicates_removed(before: &[u8], after: &[u8]) -> String {
+    let lines = |t: &[u8]| if t.is_empty() { 0 } else { t.iter().filter(|&&b| b == b'\n').count() + !t.ends_with(b"\n") as usize };
+    let (was, left) = (lines(before), lines(after));
+    match was - left {
+        0 => format!("No duplicate lines were found in {}.", plural_lines(was)),
+        1 => format!("1 duplicate line was removed. {} left.", plural_lines(left)),
+        n => format!("{} duplicate lines were removed. {} left.", stats::thousands(n as u64), plural_lines(left)),
+    }
+}
+
 struct Background {
     start: usize,
     end: usize,
@@ -620,13 +644,15 @@ struct Background {
 
 enum JobOut {
     Report { title: String, text: String, format: Format },
-    Replace { tab: u64, version: u64, start: usize, end: usize, bytes: Vec<u8>, label: String, select: bool },
+    /// `alert`: also show the label in a dialog.
+    Replace { tab: u64, version: u64, start: usize, end: usize, bytes: Vec<u8>, label: String, select: bool, alert: bool },
     Converted { title: String, bytes: Vec<u8>, format: Format, notes: Vec<String> },
     /// Files were saved: a heading and what to say about them.
     Saved { title: String, notes: Vec<String> },
     Aligned(Box<program_windows::Aligned>),
     Tree { title: String, newick: String, notes: Vec<String> },
     Blast(Box<blast_window::Results>),
+    Names(Box<ott_window::Checked>),
     Error(String),
 }
 
@@ -701,6 +727,9 @@ enum Action {
     BlastWindow,
     BlastResults,
     BlastProgress,
+    /// Check the names of the sequences with Open Tree, and show what was found again.
+    CheckNames,
+    NameResults,
     TreeWindow,
     /// Open the windows that change names of sequences and label columns.
     ChangeNames,
@@ -717,6 +746,8 @@ enum Action {
     SaveAs,
     Close(usize),
     Undo,
+    /// Cut, copy or paste cells in the alignment view.
+    Clip(aln_view::Clip),
     Redo,
     SelectAll,
     Find(Where),
@@ -740,6 +771,10 @@ enum Action {
     Prune,
     SeqStats,
     AlnStats,
+    /// Matrix › Alignment status.
+    AlnStatus,
+    /// Matrix › Profile alignment.
+    ProfileWindow,
     Distances(Distance),
     Consensus(bool),
     /// Opens the window that converts to another sequence format.
@@ -967,6 +1002,8 @@ pub struct PhloemApp {
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
+    /// The title last given to the window.
+    window_title: String,
     settings: Settings,
     jobs: Vec<Job>,
     find: FindState,
@@ -977,10 +1014,15 @@ pub struct PhloemApp {
     convert: Option<Convert>,
     /// What the last conversion changed or left out: file name and notes.
     notes: Option<(String, Vec<String>)>,
+    /// A short message to confirm: its title and text.
+    alert: Option<(String, String)>,
     nexus: nexus_window::NexusWindow,
     section: Option<section_window::SectionWindow>,
     programs: program_windows::Programs,
     blast: blast_window::Blast,
+    /// Matrix › Check names with Open Tree.
+    names: ott_window::NameCheck,
+    aln_status: status_window::Status,
     about: bool,
     /// The logo in the About window, and whether it is the one for dark themes.
     logo: Option<(bool, egui::TextureHandle)>,
@@ -1027,6 +1069,7 @@ impl PhloemApp {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
+            window_title: String::new(),
             settings,
             jobs: Vec::new(),
             find: FindState { both_strands: true, ..Default::default() },
@@ -1036,10 +1079,13 @@ impl PhloemApp {
             prune: None,
             convert: None,
             notes: None,
+            alert: None,
             nexus: Default::default(),
             section: None,
             programs: Default::default(),
             blast: Default::default(),
+            names: Default::default(),
+            aln_status: Default::default(),
             about: false,
             logo: None,
             references: false,
@@ -1184,7 +1230,7 @@ impl PhloemApp {
         for out in done {
             match out {
                 JobOut::Report { title, text, format } => self.new_tab(title, text.into_bytes(), Some(format)),
-                JobOut::Replace { tab, version, start, end, bytes, label, select } => {
+                JobOut::Replace { tab, version, start, end, bytes, label, select, alert } => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
                         if t.doc.version != version {
                             self.status = format!("{}: the file changed while it ran, so nothing was changed", label);
@@ -1195,6 +1241,9 @@ impl PhloemApp {
                                 t.editor.select(start, start + n);
                             } else {
                                 t.editor.set_cursor(start.min(t.doc.len()));
+                            }
+                            if alert {
+                                self.alert = Some(("Remove duplicate lines".into(), label.clone()));
                             }
                             self.status = label;
                         }
@@ -1211,6 +1260,7 @@ impl PhloemApp {
                 }
                 JobOut::Aligned(r) => self.aligned(*r),
                 JobOut::Blast(r) => self.blast_finished(*r),
+                JobOut::Names(r) => self.names_checked(*r),
                 JobOut::Tree { title, newick, notes } => {
                     self.status = format!("Tree made: {}", title);
                     self.notes = Some((title.clone(), notes));
@@ -1252,6 +1302,7 @@ impl PhloemApp {
                 self.set_view(View::Tree);
             }
             Action::AlignWindow => self.programs.open_align(),
+            Action::ProfileWindow => self.programs.open_profile(),
             Action::TreeWindow => self.programs.open_tree(),
             Action::ChangeNames | Action::LabelColumns => {
                 if let Some(v) = self.tab().filter(|t| t.view == View::Alignment).and_then(|t| t.aln.as_mut()) {
@@ -1267,6 +1318,8 @@ impl PhloemApp {
                 self.blast.open(row);
             }
             Action::BlastResults => self.blast.show_results(),
+            Action::CheckNames => self.names.open(),
+            Action::NameResults => self.names.show_results(),
             Action::BlastProgress => self.blast.show_progress(),
             Action::NewNexus => self.nexus.open = true,
             Action::EditSection(k) => self.open_section(Ok(k)),
@@ -1306,6 +1359,11 @@ impl PhloemApp {
                             t.editor.select(s, e);
                         }
                     }
+                }
+            }
+            Action::Clip(c) => {
+                if let Some(v) = self.tab().filter(|t| t.view == View::Alignment).and_then(|t| t.aln.as_mut()) {
+                    v.clip = Some(c);
                 }
             }
             Action::SelectAll => {
@@ -1376,6 +1434,7 @@ impl PhloemApp {
                 }
             }
             Action::SeqStats => self.seq_stats(),
+            Action::AlnStatus => self.aln_status.open(),
             Action::AlnStats => {
                 if let Some((a, name)) = self.current_alignment() {
                     let text = stats::alignment_report(&a, &name);
@@ -1538,19 +1597,22 @@ impl PhloemApp {
 
     /// Reports a finished text change, or runs one in the background.
     fn finish(&mut self, label: &'static str, r: Result<String, Background>) {
+        let alert = label == LineOp::RemoveDuplicates.label();
         match r {
-            Ok(msg) => self.status = msg,
+            Ok(msg) => {
+                if alert {
+                    self.alert = Some((label.into(), msg.clone()));
+                }
+                self.status = msg;
+            }
             Err(b) => {
                 let t = &self.tabs[self.active];
                 let (tab, version, snap) = (t.id, t.doc.version, t.doc.snapshot());
-                self.spawn(label, 1, move |_| JobOut::Replace {
-                    tab,
-                    version,
-                    start: b.start,
-                    end: b.end,
-                    bytes: (b.f)(&snap.slice(b.start, b.end)),
-                    label: label.into(),
-                    select: b.select,
+                self.spawn(label, 1, move |_| {
+                    let src = snap.slice(b.start, b.end);
+                    let bytes = (b.f)(&src);
+                    let label = if alert { duplicates_removed(&src, &bytes) } else { label.into() };
+                    JobOut::Replace { tab, version, start: b.start, end: b.end, bytes, label, select: b.select, alert }
                 });
             }
         }
@@ -1711,7 +1773,7 @@ impl PhloemApp {
             let snap = t.doc.snapshot();
             let (tab, version) = (t.id, t.doc.version);
             self.spawn(op.label(), 1, move |_| match ops::apply_to_text(&snap.slice(s, e), op, format, whole) {
-                Ok(bytes) => JobOut::Replace { tab, version, start: s, end: e, bytes, label, select: !whole },
+                Ok(bytes) => JobOut::Replace { tab, version, start: s, end: e, bytes, label, select: !whole, alert: false },
                 Err(err) => JobOut::Error(err),
             });
         }
@@ -1734,7 +1796,7 @@ impl PhloemApp {
             t.editor.set_cursor(0);
             self.status = label;
         } else {
-            self.spawn("Re-wrapping", 1, move |_| JobOut::Replace { tab, version, start: 0, end: len, bytes: ops::rewrap_fasta(&snap.to_vec(), width), label, select: false });
+            self.spawn("Re-wrapping", 1, move |_| JobOut::Replace { tab, version, start: 0, end: len, bytes: ops::rewrap_fasta(&snap.to_vec(), width), label, select: false, alert: false });
         }
     }
 
@@ -1881,7 +1943,7 @@ impl PhloemApp {
                 if n == 0 {
                     return JobOut::Error("No matches to replace".into());
                 }
-                JobOut::Replace { tab, version, start: 0, end: len, bytes: out, label: format!("Replaced {}", stats::thousands(n as u64)), select: false }
+                JobOut::Replace { tab, version, start: 0, end: len, bytes: out, label: format!("Replaced {}", stats::thousands(n as u64)), select: false, alert: false }
             });
         }
     }
@@ -1973,6 +2035,12 @@ impl PhloemApp {
                 item(ui, "Undo", Some(sc(CMD, Key::Z)), Action::Undo, actions);
                 item(ui, "Redo", Some(sc(CMD, Key::Y)), Action::Redo, actions);
                 ui.separator();
+                if view == View::Alignment {
+                    item(ui, "Cut", Some(sc(CMD, Key::X)), Action::Clip(aln_view::Clip::Cut), actions);
+                    item(ui, "Copy", Some(sc(CMD, Key::C)), Action::Clip(aln_view::Clip::Copy), actions);
+                    item(ui, "Paste", Some(sc(CMD, Key::V)), Action::Clip(aln_view::Clip::Paste), actions);
+                    ui.separator();
+                }
                 item(ui, "Select all", Some(sc(CMD, Key::A)), Action::SelectAll, actions);
                 ui.separator();
                 item(ui, "Find / replace…", Some(sc(CMD, Key::F)), Action::Find(Where::File), actions);
@@ -2065,8 +2133,9 @@ impl PhloemApp {
                 menu(ui, "Matrix", 340.0, |ui| {
                     let nexus = self.tabs.get(self.active).map_or(false, |t| t.format == Format::Nexus);
                     let mut tool = None;
-                    tool_rows(ui, &[("Add taxa…", MatrixTool::AddTaxa), ("Character list…", MatrixTool::List), ("Recode states…", MatrixTool::Recode)], nexus, &mut tool);
+                    tool_rows(ui, &[("Character list…", MatrixTool::List), ("Recode states…", MatrixTool::Recode)], nexus, &mut tool);
                     menu(ui, "Taxa", 300.0, |ui| {
+                        tool_rows(ui, &[("Add taxa…", MatrixTool::AddTaxa)], nexus, &mut tool);
                         item(ui, "Change names…", None, Action::ChangeNames, actions);
                         tool_rows(ui, &[("Merge sequences…", MatrixTool::Merge), ("Exclude sequences", MatrixTool::ExcludeRows(true)), ("Include sequences", MatrixTool::ExcludeRows(false))], nexus, &mut tool);
                         ui.separator();
@@ -2096,6 +2165,7 @@ impl PhloemApp {
                     actions.extend(tool.map(Action::Matrix));
                     ui.separator();
                     item(ui, "Align sequences (Clustal Omega, PRANK)…", None, Action::AlignWindow, actions);
+                    item(ui, "Profile alignment (Clustal Omega)…", None, Action::ProfileWindow, actions);
                     item(ui, "Neighbor-joining tree (DecentTree)…", None, Action::TreeWindow, actions);
                     ui.separator();
                     item(ui, "BLAST search for the selected sequence…", None, Action::BlastWindow, actions);
@@ -2105,7 +2175,12 @@ impl PhloemApp {
                     if self.blast.has_results() {
                         item(ui, "BLAST matches", None, Action::BlastResults, actions);
                     }
+                    item(ui, "Check names with Open Tree…", None, Action::CheckNames, actions);
+                    if self.names.has_results() {
+                        item(ui, "Names found in Open Tree", None, Action::NameResults, actions);
+                    }
                     ui.separator();
+                    item(ui, "Alignment status", None, Action::AlnStatus, actions);
                     item(ui, "Statistics", None, Action::AlnStats, actions);
                     menu(ui, "Distance matrix", 0.0, |ui| {
                         item(ui, "p-distance", None, Action::Distances(Distance::P), actions);
@@ -2240,7 +2315,7 @@ impl PhloemApp {
                 ui.label(human_size(t.doc.len()));
                 ui.label(if t.doc.uses_crlf() { "CRLF" } else { "LF" });
                 ui.label(t.doc.encoding.label());
-                if !t.format.is_code() && t.format != Format::Newick {
+                if t.sequences {
                     ui.label(t.seq_type.nexus_name());
                 }
                 Self::problem_count(t, ui, actions);
@@ -2460,6 +2535,8 @@ impl PhloemApp {
         self.files_window(ctx);
         self.program_windows(ctx);
         self.blast_windows(ctx);
+        self.name_check_windows(ctx);
+        self.status_window(ctx);
         self.print_window(ctx);
         self.update_window(ctx);
         self.section_window(ctx);
@@ -2687,6 +2764,18 @@ impl PhloemApp {
                 if open {
                     self.convert = Some(c);
                 }
+            }
+        }
+
+        if let Some((title, text)) = &self.alert {
+            let mut close = false;
+            egui::Window::new(title.as_str()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(text.as_str());
+                ui.add_space(6.0);
+                close = ui.button("OK").clicked() || ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape));
+            });
+            if close {
+                self.alert = None;
             }
         }
 
@@ -2946,6 +3035,13 @@ impl eframe::App for PhloemApp {
             self.open_path(p);
         }
 
+        // The file in front, also shown on the taskbar when Phloem is minimized.
+        let title = self.tabs.get(self.active).map_or_else(|| "Phloem".to_string(), |t| format!("{} – Phloem", t.title()));
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+
         let mut actions = Vec::new();
         self.shortcuts(ctx, &mut actions);
 
@@ -3067,6 +3163,14 @@ mod tests {
 
     fn text(t: &Tab) -> String {
         String::from_utf8(t.doc.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn removed_duplicates_are_counted() {
+        let mut t = Tab::new(1, "x.txt".into(), None, Document::from_bytes(b"a\nb\na\na\nc".to_vec()));
+        assert_eq!(t.line_op(LineOp::RemoveDuplicates).ok().unwrap(), "2 duplicate lines were removed. 3 lines left.");
+        assert_eq!(t.line_op(LineOp::RemoveDuplicates).ok().unwrap(), "No duplicate lines were found in 3 lines.");
+        assert_eq!(duplicates_removed(b"x\nx\n", b"x\n"), "1 duplicate line was removed. 1 line left.");
     }
 
     #[test]
@@ -3339,6 +3443,18 @@ mod tests {
         t.sync_to_text();
         let s = text(&t);
         assert!(s.contains("[note]") && s.contains("A  11") && s.contains("BEGIN TREES;"), "{}", s);
+    }
+
+    #[test]
+    fn text_and_markdown_name_no_kind_of_sequence() {
+        let t = |name: &str, s: &str| Tab::new(1, name.into(), Some(name.into()), Document::from_bytes(s.as_bytes().to_vec())).sequences;
+        assert!(!t("x.txt", "Things to do today: write the paper, then check the alignment.\n"));
+        assert!(!t("x.txt", "MKVLAAGIVGLLLAQ\n"));
+        assert!(!t("x.md", "# Notes\n\nMKVLAAGIVGLLLAQ and some words.\n"));
+        assert!(!t("notes", "Plain words with no file type.\n"));
+        assert!(t("x.fasta", ">a\nMKVLAAGIVGLLLAQ\n"));
+        let n = Tab::new(1, "x.nex".into(), Some("x.nex".into()), Document::from_bytes(b"#NEXUS\nBEGIN DATA;\nDIMENSIONS NTAX=1 NCHAR=2;\nFORMAT DATATYPE=DNA;\nMATRIX\nA AC\n;\nEND;\n".to_vec()));
+        assert!(n.sequences);
     }
 
     #[test]
